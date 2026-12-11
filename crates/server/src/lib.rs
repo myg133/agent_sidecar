@@ -113,7 +113,11 @@ type Shared = Arc<Sidecar>;
 
 /// 统一错误响应（契约里 `{error:{code,message}}`）。
 fn err_response(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, Json(json!({"error": {"code": code, "message": message}}))).into_response()
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response()
 }
 
 /// 统一成功响应。
@@ -143,10 +147,19 @@ impl Sidecar {
     }
 
     /// 受理。
-    async fn dispatch(self: &Shared, body: Result<Json<RunRequest>, axum::extract::rejection::JsonRejection>) -> Response {
+    async fn dispatch(
+        self: &Shared,
+        body: Result<Json<RunRequest>, axum::extract::rejection::JsonRejection>,
+    ) -> Response {
         let Json(req) = match body {
             Ok(v) => v,
-            Err(_) => return err_response(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PAYLOAD", "请求体不是合法 JSON"),
+            Err(_) => {
+                return err_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PAYLOAD",
+                    "请求体不是合法 JSON",
+                )
+            }
         };
         if req.protocol_version != PROTOCOL_VERSION {
             return err_response(
@@ -156,7 +169,11 @@ impl Sidecar {
             );
         }
         if req.run_id.is_empty() || req.attempt_id.is_empty() || req.session_id.is_empty() {
-            return err_response(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PAYLOAD", "缺少 runId / attemptId / sessionId");
+            return err_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PAYLOAD",
+                "缺少 runId / attemptId / sessionId",
+            );
         }
         let Some(engine_cfg) = self.config.engines.get(&req.runtime.engine).cloned() else {
             return err_response(
@@ -166,7 +183,11 @@ impl Sidecar {
             );
         };
         if engine_cfg.command.is_empty() {
-            return err_response(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PAYLOAD", "引擎命令为空");
+            return err_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PAYLOAD",
+                "引擎命令为空",
+            );
         }
 
         // 受理幂等：同 attemptId 同体重送返回原回执；异体 409
@@ -177,13 +198,23 @@ impl Sidecar {
                 if *prev == fingerprint {
                     return (StatusCode::ACCEPTED, Json(receipt.clone())).into_response();
                 }
-                return err_response(StatusCode::CONFLICT, "IDEMPOTENCY_CONFLICT", "attemptId 已被不同请求体占用");
+                return err_response(
+                    StatusCode::CONFLICT,
+                    "IDEMPOTENCY_CONFLICT",
+                    "attemptId 已被不同请求体占用",
+                );
             }
         }
 
         let work_dir = match self.work_root.prepare(&req.run_id) {
             Ok(d) => d,
-            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "WORKDIR_FAILED", &e.to_string()),
+            Err(e) => {
+                return err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "WORKDIR_FAILED",
+                    &e.to_string(),
+                )
+            }
         };
 
         let handle = Arc::new(RunHandle {
@@ -230,7 +261,10 @@ impl Sidecar {
             self.settle(
                 &handle,
                 "failed",
-                Some(ProtocolError::new("UNKNOWN_PARSER", format!("未知 parser: {}", engine_cfg.parser))),
+                Some(ProtocolError::new(
+                    "UNKNOWN_PARSER",
+                    format!("未知 parser: {}", engine_cfg.parser),
+                )),
                 None,
             )
             .await;
@@ -239,14 +273,22 @@ impl Sidecar {
 
         let mut cmd = Command::new(&engine_cfg.command[0]);
         cmd.args(&engine_cfg.command[1..]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         // 隔离工作目录
         let _ = cmd.current_dir(&handle.work_dir);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.settle(&handle, "failed", Some(ProtocolError::new("ENGINE_SPAWN_FAILED", e.to_string())), None).await;
+                self.settle(
+                    &handle,
+                    "failed",
+                    Some(ProtocolError::new("ENGINE_SPAWN_FAILED", e.to_string())),
+                    None,
+                )
+                .await;
                 return;
             }
         };
@@ -277,7 +319,9 @@ impl Sidecar {
                 let secs = Duration::from_secs(hb_interval as u64);
                 loop {
                     tokio::time::sleep(secs).await;
-                    if hb_handle.finished.load(Ordering::SeqCst) || hb_handle.cancel.load(Ordering::SeqCst) {
+                    if hb_handle.finished.load(Ordering::SeqCst)
+                        || hb_handle.cancel.load(Ordering::SeqCst)
+                    {
                         return;
                     }
                     let ev = hb_handle.factory().event(EventKind::Heartbeat);
@@ -313,7 +357,10 @@ impl Sidecar {
             self.settle(
                 &handle,
                 "failed",
-                Some(ProtocolError::new("ENGINE_SPAWN_FAILED", "无法取得引擎 stdout")),
+                Some(ProtocolError::new(
+                    "ENGINE_SPAWN_FAILED",
+                    "无法取得引擎 stdout",
+                )),
                 None,
             )
             .await;
@@ -328,16 +375,29 @@ impl Sidecar {
             let now = time::now_unix();
             if now > deadline || now - started > budget {
                 self.kill_child(&handle).await;
-                self.settle(&handle, "failed", Some(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间")), None).await;
+                self.settle(
+                    &handle,
+                    "failed",
+                    Some(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间")),
+                    None,
+                )
+                .await;
                 return;
             }
             let remaining = (deadline.min(started + budget) - now).max(1) as u64;
-            let next = tokio::time::timeout(Duration::from_secs(remaining), lines.next_line()).await;
+            let next =
+                tokio::time::timeout(Duration::from_secs(remaining), lines.next_line()).await;
             let line = match next {
                 Err(_) => {
                     // 读超时：引擎长时间无输出
                     self.kill_child(&handle).await;
-                    self.settle(&handle, "failed", Some(ProtocolError::new("TIMEOUT", "引擎长时间无输出，已终止")), None).await;
+                    self.settle(
+                        &handle,
+                        "failed",
+                        Some(ProtocolError::new("TIMEOUT", "引擎长时间无输出，已终止")),
+                        None,
+                    )
+                    .await;
                     return;
                 }
                 Ok(Ok(None)) => break, // EOF
@@ -353,7 +413,13 @@ impl Sidecar {
                 Ok(evs) => evs,
                 Err(e) => {
                     self.kill_child(&handle).await;
-                    self.settle(&handle, "failed", Some(ProtocolError::new("AGENT_OUTPUT_INVALID", e.to_string())), None).await;
+                    self.settle(
+                        &handle,
+                        "failed",
+                        Some(ProtocolError::new("AGENT_OUTPUT_INVALID", e.to_string())),
+                        None,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -381,12 +447,16 @@ impl Sidecar {
 
             for tc in parser.take_tool_calls() {
                 // 工具边界：只能调用本步声明过的工具
-                let declared: Vec<String> = handle.step.tools.iter().map(|t| t.name.clone()).collect();
+                let declared: Vec<String> =
+                    handle.step.tools.iter().map(|t| t.name.clone()).collect();
                 if !declared.is_empty() && !declared.contains(&tc.tool_name) {
                     self.settle(
                         &handle,
                         "failed",
-                        Some(ProtocolError::new("TOOL_NOT_DECLARED", format!("工具未在本步声明: {}", tc.tool_name))),
+                        Some(ProtocolError::new(
+                            "TOOL_NOT_DECLARED",
+                            format!("工具未在本步声明: {}", tc.tool_name),
+                        )),
                         None,
                     )
                     .await;
@@ -394,13 +464,24 @@ impl Sidecar {
                     return;
                 }
                 // 工具入参不得携带执行标识或回调地址
-                const BANNED: [&str; 7] = ["runId", "attemptId", "stepRunId", "sessionId", "callbackId", "callbackUrl", "traceId"];
+                const BANNED: [&str; 7] = [
+                    "runId",
+                    "attemptId",
+                    "stepRunId",
+                    "sessionId",
+                    "callbackId",
+                    "callbackUrl",
+                    "traceId",
+                ];
                 if let Some(obj) = tc.args.as_object() {
                     if BANNED.iter().any(|k| obj.contains_key(*k)) {
                         self.settle(
                             &handle,
                             "failed",
-                            Some(ProtocolError::new("TOOL_ARGS_FORBIDDEN", "工具入参携带了执行标识或回调地址")),
+                            Some(ProtocolError::new(
+                                "TOOL_ARGS_FORBIDDEN",
+                                "工具入参携带了执行标识或回调地址",
+                            )),
                             None,
                         )
                         .await;
@@ -415,7 +496,13 @@ impl Sidecar {
                 let reply = self.emit(&handle, &payload).await;
                 let Some(reply) = reply else {
                     self.kill_child(&handle).await;
-                    self.settle(&handle, "failed", Some(ProtocolError::new("PLATFORM_UNREACHABLE", "平台回调失败")), None).await;
+                    self.settle(
+                        &handle,
+                        "failed",
+                        Some(ProtocolError::new("PLATFORM_UNREACHABLE", "平台回调失败")),
+                        None,
+                    )
+                    .await;
                     return;
                 };
                 // 工具结果走 tool_call 的 HTTP 响应体（**平台 → sidecar 方向**），
@@ -444,7 +531,10 @@ impl Sidecar {
                 self.settle(
                     &handle,
                     "failed",
-                    Some(ProtocolError::new("AGENT_EXIT_NONZERO", format!("引擎退出码 {code_num}"))),
+                    Some(ProtocolError::new(
+                        "AGENT_EXIT_NONZERO",
+                        format!("引擎退出码 {code_num}"),
+                    )),
                     None,
                 )
                 .await;
@@ -453,14 +543,26 @@ impl Sidecar {
                 self.settle(
                     &handle,
                     "failed",
-                    Some(ProtocolError::new("ENGINE_EXIT_UNKNOWN", "无法确认引擎退出状态")),
+                    Some(ProtocolError::new(
+                        "ENGINE_EXIT_UNKNOWN",
+                        "无法确认引擎退出状态",
+                    )),
                     None,
                 )
                 .await;
             }
             Some(_) => {
                 if !parser.finished() {
-                    self.settle(&handle, "failed", Some(ProtocolError::new("AGENT_OUTPUT_INVALID", "引擎未给出结束标志")), None).await;
+                    self.settle(
+                        &handle,
+                        "failed",
+                        Some(ProtocolError::new(
+                            "AGENT_OUTPUT_INVALID",
+                            "引擎未给出结束标志",
+                        )),
+                        None,
+                    )
+                    .await;
                     return;
                 }
                 self.complete_step(&handle, parser.output_text()).await;
@@ -493,13 +595,22 @@ impl Sidecar {
 
         match act {
             StepActionAction::Fail => {
-                self.settle(handle, "failed", Some(ProtocolError::new("STEP_FAILED", "平台裁决该步骤失败")), None).await;
+                self.settle(
+                    handle,
+                    "failed",
+                    Some(ProtocolError::new("STEP_FAILED", "平台裁决该步骤失败")),
+                    None,
+                )
+                .await;
             }
             StepActionAction::Retry => {
                 self.settle(
                     handle,
                     "failed",
-                    Some(ProtocolError::new("STEP_RETRY_REQUESTED", "平台要求重试（参考实现未实现多步重试）")),
+                    Some(ProtocolError::new(
+                        "STEP_RETRY_REQUESTED",
+                        "平台要求重试（参考实现未实现多步重试）",
+                    )),
                     None,
                 )
                 .await;
@@ -513,7 +624,10 @@ impl Sidecar {
                 self.settle(
                     handle,
                     "failed",
-                    Some(ProtocolError::new("STEP_NEXT_UNSUPPORTED", "参考实现未实现多步推进")),
+                    Some(ProtocolError::new(
+                        "STEP_NEXT_UNSUPPORTED",
+                        "参考实现未实现多步推进",
+                    )),
                     None,
                 )
                 .await;
@@ -525,7 +639,13 @@ impl Sidecar {
     }
 
     /// 终态上报（只发一次）。
-    async fn settle(&self, handle: &Arc<RunHandle>, runtime_status: &str, error: Option<ProtocolError>, usage: Option<Usage>) {
+    async fn settle(
+        &self,
+        handle: &Arc<RunHandle>,
+        runtime_status: &str,
+        error: Option<ProtocolError>,
+        usage: Option<Usage>,
+    ) {
         if handle.finished.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -623,12 +743,20 @@ async fn post_callbacks(
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(value)) = body else {
-        return err_response(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_PAYLOAD", "请求体不是合法 JSON");
+        return err_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_PAYLOAD",
+            "请求体不是合法 JSON",
+        );
     };
     if let Some(cb) = value.get("callbackId").and_then(Value::as_str) {
         let handle = { sc.runs.read().await.get(&run_id).cloned() };
         if let Some(handle) = handle {
-            handle.replies.lock().await.insert(cb.to_string(), value.clone());
+            handle
+                .replies
+                .lock()
+                .await
+                .insert(cb.to_string(), value.clone());
         }
     }
     ok_json(json!({
@@ -663,12 +791,15 @@ async fn post_cancel(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
     sc.settle(&handle, "cancelled", None, None).await;
-    (StatusCode::ACCEPTED, Json(AcceptReceipt {
-        protocol_version: PROTOCOL_VERSION,
-        run_id: handle.run_id.clone(),
-        attempt_id: handle.attempt_id.clone(),
-        status: ACCEPT_RECEIPT_STATUS.to_string(),
-    }))
+    (
+        StatusCode::ACCEPTED,
+        Json(AcceptReceipt {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: handle.run_id.clone(),
+            attempt_id: handle.attempt_id.clone(),
+            status: ACCEPT_RECEIPT_STATUS.to_string(),
+        }),
+    )
         .into_response()
 }
 
@@ -747,12 +878,15 @@ async fn post_admin_kill(State(sc): State<Shared>, AxumPath(run_id): AxumPath<St
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
     sc.settle(&handle, "cancelled", None, None).await;
-    (StatusCode::ACCEPTED, Json(AcceptReceipt {
-        protocol_version: PROTOCOL_VERSION,
-        run_id: handle.run_id.clone(),
-        attempt_id: handle.attempt_id.clone(),
-        status: ACCEPT_RECEIPT_STATUS.to_string(),
-    }))
+    (
+        StatusCode::ACCEPTED,
+        Json(AcceptReceipt {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: handle.run_id.clone(),
+            attempt_id: handle.attempt_id.clone(),
+            status: ACCEPT_RECEIPT_STATUS.to_string(),
+        }),
+    )
         .into_response()
 }
 

@@ -4,7 +4,7 @@
 
 | 文件 | 内容 | 消费方 |
 |---|---|---|
-| `spec/envelope.schema.json` | 公共信封 + 共享 `$defs`（`Id` / `Runtime` / `Error` / `Usage` / `SchemaSubset` / `ReservedToolName`） | 全部 |
+| `spec/envelope.schema.json` | 公共信封 + 共享 `$defs`（`Id` / `Runtime` / `Error` / `Usage` / `SchemaSubset` / `SchemaDocument` / `ReservedToolName`） | 全部 |
 | `spec/events.schema.json` | 流式事件（`turn` / `step_completed` / `tool_call` / `tool_result` / `heartbeat` / `settled`） | sidecar → 平台 |
 | `spec/tool.schema.json` | AI 面：工具契约 `ToolSpec`、信任等级 `TrustLevel`、工具目录 `ToolCatalog` | 平台声明 → agent 消费 |
 | `spec/step.schema.json` | AI 面：步骤 `StepSpec`、步骤结果 `StepOutcome`、平台裁决 `StepAction` | 平台 → sidecar → agent |
@@ -12,6 +12,7 @@
 | `spec/openapi.yaml` | 控制面 HTTP 端点（OpenAPI **3.1.0**，与 JSON Schema 2020-12 对齐） | 平台侧 SDK / sidecar server |
 | `spec/events.md` | 人读版事件表、错误码、状态机、恢复语义 | 人（**只做注释，不是真值**） |
 | `manifest.json` | 逐文件 sha256 —— **下游 pin 本契约的凭据** | 下游项目 |
+| `tools/gen-rust.py` | 从 `spec/**` 生成 Rust 类型 / `--check` 检测漂移 | CI + `crates/contracts` |
 | `tools/gen-manifest.py` | 生成 / 校验 manifest | CI |
 
 ---
@@ -41,6 +42,8 @@ CI 门禁：契约变了但生成物没重生成 → 失败                     
 
 **规则**：
 - 禁止手写生成物；禁止在业务代码里复制契约字段。
+- 生成物**过一遍 rustfmt**（与 `cargo fmt --check` 同一形态）——否则格式门禁与漂移门禁互相打架；
+  CI 因此钉住 Rust 工具链版本（1.96.0），rustfmt 版本漂移会让 `--check` 误报漂移。
 - **关键约束不能只写在 `format` 里**：`format: date-time` 在多数工具链里只是注解、不被强制，
   要可强制就得同时给 `pattern`（本契约的时间戳已带 `pattern`）。
 - 破坏性变更（删改字段 / 改语义 / 改必填）必须 bump `protocolVersion` + 契约 `version`，并写 `CHANGELOG.md`。

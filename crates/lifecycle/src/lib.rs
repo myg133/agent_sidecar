@@ -63,7 +63,9 @@ impl WorkRoot {
     /// **安全原则**：宁可多杀一个已退出的 PID（无副作用），不可漏掉真正在跑的孤儿。
     pub fn reap_orphans(&self) -> Vec<u32> {
         let mut reaped = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.root) else { return reaped };
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return reaped;
+        };
         for entry in entries.flatten() {
             let path = entry.path().join("run.json");
             let Ok(raw) = fs::read(&path) else { continue };
@@ -114,7 +116,9 @@ pub fn process_alive(pid: u32) -> bool {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         // signal 0 只做存在性检查；EPERM 说明进程存在但无权限 → 视为存活
-        unsafe { kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1) }
+        unsafe {
+            kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+        }
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -181,7 +185,12 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("fde-lifecycle-rec-{}", std::process::id()));
         let root = WorkRoot::new(&tmp).unwrap();
         let dir = root.prepare("run_x").unwrap();
-        let rec = RunRecord { pid: 1234, run_id: "run_x".into(), session_id: None, engine: None };
+        let rec = RunRecord {
+            pid: 1234,
+            run_id: "run_x".into(),
+            session_id: None,
+            engine: None,
+        };
         root.write_record(&dir, &rec).unwrap();
         let raw = fs::read(dir.join("run.json")).unwrap();
         let back: RunRecord = serde_json::from_slice(&raw).unwrap();
@@ -205,7 +214,10 @@ mod tests {
             .spawn()
             .expect("spawn");
         #[cfg(unix)]
-        let mut child = std::process::Command::new("sleep").arg("60").spawn().expect("spawn");
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn");
         let pid = child.id();
         assert!(process_alive(pid), "子进程应存活");
 
@@ -214,7 +226,12 @@ mod tests {
         let dir = root.prepare("run_orphan").unwrap();
         root.write_record(
             &dir,
-            &RunRecord { pid, run_id: "run_orphan".into(), session_id: None, engine: None },
+            &RunRecord {
+                pid,
+                run_id: "run_orphan".into(),
+                session_id: None,
+                engine: None,
+            },
         )
         .unwrap();
 
@@ -242,7 +259,12 @@ mod tests {
         let dir = root.prepare("run_dead").unwrap();
         root.write_record(
             &dir,
-            &RunRecord { pid: 0, run_id: "run_dead".into(), session_id: None, engine: None },
+            &RunRecord {
+                pid: 0,
+                run_id: "run_dead".into(),
+                session_id: None,
+                engine: None,
+            },
         )
         .unwrap();
         assert!(root.reap_orphans().is_empty());

@@ -17,7 +17,12 @@ pub use generated::Error as ProtocolError;
 impl Error {
     /// 构造一个协议错误。
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into(), details: None, retryable: None }
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            details: None,
+            retryable: None,
+        }
     }
 
     /// 标记为「可修正」——agent 修正后可发起新的逻辑调用。
@@ -36,7 +41,11 @@ pub use generated::CallbackEventKind as EventKind;
 /// 内部的兜底值，不是契约的一部分。
 impl Default for Limits {
     fn default() -> Self {
-        Self { concurrency_total: 8, concurrency_per_engine: 4, timeout_seconds: 600 }
+        Self {
+            concurrency_total: 8,
+            concurrency_per_engine: 4,
+            timeout_seconds: 600,
+        }
     }
 }
 

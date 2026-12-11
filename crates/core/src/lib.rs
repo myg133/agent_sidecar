@@ -135,7 +135,10 @@ mod tests {
         let ev = f.event(EventKind::Turn);
         assert!(ev.callback_id.is_some());
         assert_eq!(ev.run_id, "run_1");
-        assert_eq!(ev.protocol_version, agent_sidecar_contracts::PROTOCOL_VERSION);
+        assert_eq!(
+            ev.protocol_version,
+            agent_sidecar_contracts::PROTOCOL_VERSION
+        );
     }
 
     #[test]
@@ -152,7 +155,16 @@ mod tests {
         let ev = f.event(EventKind::Heartbeat);
         let json = serde_json::to_value(&ev).unwrap();
         let obj = json.as_object().unwrap();
-        for k in ["text", "stopReason", "toolName", "args", "result", "runtimeStatus", "usage", "error"] {
+        for k in [
+            "text",
+            "stopReason",
+            "toolName",
+            "args",
+            "result",
+            "runtimeStatus",
+            "usage",
+            "error",
+        ] {
             assert!(!obj.contains_key(k), "不该出现的字段: {k}");
         }
     }

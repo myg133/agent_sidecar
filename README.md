@@ -90,6 +90,10 @@ target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-ro
 `contracts/spec/**` 是唯一真值，Rust 类型由 `contracts/tools/gen-rust.py` 生成到
 `crates/contracts/src/generated.rs`（带 `DO NOT EDIT` 头）。CI 用 `--check` 检测漂移。
 
+生成物**过一遍 `rustfmt`**（与 `cargo fmt --check` 同一形态）——否则「格式门禁」与「漂移门禁」
+会互相打架：一个说「要重排」，一个说「和提交的不一样」。
+Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 `--check` 误报漂移。
+
 生成器覆盖：跨文件 `$ref` · OpenAPI 内部引用 · object/array/enum/const · 递归引用自动装箱 · Rust 关键字转义（`r#type`）· `x-rust-type`（不透明 JSON 文档）。
 
 **根级 `oneOf` 不生成 Rust `enum`**——事件是判别联合但**线格式是扁平对象**，生成为 `untagged` 枚举会在反序列化时静默选错分支；因此生成**扁平结构**（属性取各分支并集、必填取各分支交集），分支由 `kind` 判别。
@@ -105,7 +109,8 @@ target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-ro
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py`
 
-**当前状态：Rust 42/42、Python 参考实现 42/42。**
+**当前状态：Rust 42/42、Python 参考实现 42/42。CI 两者都跑**（矩阵 `[rust, python]`）——
+「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
 
@@ -119,6 +124,7 @@ target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-ro
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `/v1/admin/limits` 已暴露，但**尚未真正参与调度**（只报不拦） |
+| Rust 工具链版本 | CI 钉在 **1.96.0**——生成物要过 rustfmt，版本漂移会让 `gen-rust.py --check` 误报漂移 |
 
 ---
 

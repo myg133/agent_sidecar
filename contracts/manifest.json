@@ -8,11 +8,11 @@
     "契约正文真值在 spec/ 下；改动正文必须 bump version 并写 CHANGELOG.md。"
   ],
   "files": {
-    "spec/envelope.schema.json": "29b788aa2576369a7bd4328b76f13a2d4c3dbc645f10324429e9f6baaa0a0972",
-    "spec/events.schema.json": "be7cd04d7d9d02bc523e0a7fbfdb25800534ce055a056edfc1494aa4d6c20e34",
-    "spec/tool.schema.json": "7fcca5cf2302f358e4fc007993c809aa1661ecd6fd117bec9d7148d81c00287b",
-    "spec/step.schema.json": "670aa838edb39436654a836138f63dffab036607317755272579240a9347d0c2",
+    "spec/envelope.schema.json": "448995fd9bb93f0f3207409575ef849c84698f575073ba9c36784a65f92cdfba",
+    "spec/events.schema.json": "5c68f69eb493ff5cc7a5eda2e34aeb79efb836594e8f2eafbc747727a39bcad3",
+    "spec/tool.schema.json": "c19ff684a54c125f94f2fbf47bc9d920aeb06db7732a9be806f8b67624283d60",
+    "spec/step.schema.json": "a5eb23041b82dbac30cb05c8e64b6896ccad4df3df4bcb924680ce900d1be0c0",
     "spec/audit.schema.json": "8b1d867c896b55ca2cf4221cd930df921db95cdf4bec6b6ea7b94cbace894515",
-    "spec/openapi.yaml": "dc4394f4674534f55d10e13731d9f58fc64fb2b6bc541accfb361301fd49467a"
+    "spec/openapi.yaml": "a71542098f26ca7c4d503fc9e80a21e1b3d95a5f3542c795f901527a85bb524e"
   }
 }

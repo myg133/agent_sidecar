@@ -22,19 +22,28 @@ pub struct Url {
 }
 
 pub fn parse_url(raw: &str) -> Result<Url, String> {
-    let rest = raw.strip_prefix("http://").ok_or_else(|| format!("仅支持 http://，收到: {raw}"))?;
+    let rest = raw
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("仅支持 http://，收到: {raw}"))?;
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| format!("端口非法: {p}"))?),
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| format!("端口非法: {p}"))?,
+        ),
         None => (authority.to_string(), 80),
     };
     if host.is_empty() {
         return Err("URL 缺少 host".to_string());
     }
-    Ok(Url { host, port, path: path.to_string() })
+    Ok(Url {
+        host,
+        port,
+        path: path.to_string(),
+    })
 }
 
 /// HTTP 响应。
@@ -61,7 +70,11 @@ pub struct PlatformClient {
 
 impl PlatformClient {
     pub fn new(url: &str) -> Result<Self, String> {
-        Ok(Self { url: parse_url(url)?, timeout: Duration::from_secs(10), attempts: 3 })
+        Ok(Self {
+            url: parse_url(url)?,
+            timeout: Duration::from_secs(10),
+            attempts: 3,
+        })
     }
 
     /// POST 一条消息；失败时用**同一请求体**有界重试。
@@ -85,17 +98,20 @@ impl PlatformClient {
     }
 
     async fn post_once(&self, body: &str) -> Result<HttpResponse, String> {
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect((self.url.host.as_str(), self.url.port)))
-            .await
-            .map_err(|_| "连接超时".to_string())?
-            .map_err(|e| e.to_string())?;
+        let stream = tokio::time::timeout(
+            self.timeout,
+            TcpStream::connect((self.url.host.as_str(), self.url.port)),
+        )
+        .await
+        .map_err(|_| "连接超时".to_string())?
+        .map_err(|e| e.to_string())?;
 
         let request = format!(
             "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.url.path,
             self.url.host,
             self.url.port,
-            body.as_bytes().len(),
+            body.len(),
             body
         );
 
@@ -163,9 +179,9 @@ pub fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
 fn decode_chunked(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
-    loop {
-        let Some((size_line, tail)) = rest.split_once("\r\n") else { break };
-        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+    while let Some((size_line, tail)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16)
+            .unwrap_or(0);
         if size == 0 {
             break;
         }

@@ -4,6 +4,7 @@
 **真值在 `contracts/spec/**`，本脚本只做翻译，不做判断。**
 产物 `crates/contracts/src/generated.rs` 带 "DO NOT EDIT" 头，
 CI 用 `--check` 检测漂移（契约改了但没重新生成 → 失败）。
+生成物经过 rustfmt，与 `cargo fmt --check` 保持同一形态。
 
     python contracts/tools/gen-rust.py            # 生成
     python contracts/tools/gen-rust.py --check    # 只校验，不一致退出 1
@@ -38,6 +39,8 @@ import glob
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 
 import yaml
@@ -392,6 +395,37 @@ class Generator:
         self.write_struct_body(name, props, resolved, common, None)
 
 
+def rustfmt(src: str) -> str:
+    """把生成结果交给 rustfmt —— 生成物必须与 `cargo fmt` 对齐。
+
+    CI 既有 `cargo fmt --check`（查 generated.rs 的格式），又有
+    `gen-rust.py --check`（查生成物是否漂移）。若生成器不经过 rustfmt，
+    两道门禁会互相打架：格式门禁说「要重排」，漂移门禁说「和提交的不一样」。
+
+    rustfmt 版本必须与 CI 一致（CI 钉了工具链版本）——否则格式在两边不一致。
+    """
+    exe = shutil.which("rustfmt")
+    if exe is None:
+        print(
+            "找不到 rustfmt —— 生成物必须与 rustfmt 对齐。\n"
+            "    rustup component add rustfmt",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    proc = subprocess.run(
+        [exe, "--edition", "2021", "--emit", "stdout"],
+        input=src,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        print("rustfmt 失败：", file=sys.stderr)
+        print(proc.stderr, file=sys.stderr)
+        sys.exit(2)
+    return proc.stdout
+
+
 def main(argv: list[str]) -> int:
     gen = Generator()
     gen.load()
@@ -408,6 +442,7 @@ def main(argv: list[str]) -> int:
 
     body = HEADER + "\n".join(gen.out) + "\n" + "\n".join(gen.const_out)
     body = body.rstrip() + "\n"
+    body = rustfmt(body)
 
     check = "--check" in argv
     if check:

@@ -11,7 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链版本钉死：生成器要过 rustfmt，版本漂移会让 `gen-rust.py --check` 在 CI 里误报漂移。
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
       - name: 格式化检查
         run: cargo fmt --all -- --check
@@ -40,19 +41,28 @@ jobs:
         run: python contracts/tools/gen-manifest.py --check
 
   conformance:
-    name: 一致性套件（Rust 实现）
+    name: 一致性套件（${{ matrix.impl }} 参考实现）
     runs-on: ubuntu-latest
     needs: [rust, contract]
+    strategy:
+      fail-fast: false
+      matrix:
+        impl: [rust, python]
+    env:
+      FDE_SIDECAR: ${{ matrix.impl }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
+        if: matrix.impl == 'rust'
       - uses: Swatinem/rust-cache@v2
+        if: matrix.impl == 'rust'
       - name: 安装依赖
         run: pip install jsonschema pyyaml pytest httpx
-      - name: 构建 sidecar
+      - name: 构建 sidecar（只有 Rust 实现需要）
+        if: matrix.impl == 'rust'
         run: cargo build --release
       - name: 一致性套件
         run: python conformance/run.py

@@ -13,7 +13,7 @@ sidecar 都必须是绿的。
 **默认被测实现是 Rust 参考实现**（`crates/`，S2 交付）：
 
 ```bash
-cargo build --release --manifest-path packages/agent-sidecar/Cargo.toml
+cargo build --release --manifest-path Cargo.toml   # 仓根
 python conformance/run.py
 ```
 
@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 42/42（357s）、Python 42/42（374s）——同一套用例，两种实现，互为可平替。**
+**当前状态：Rust 42/42（349.90s）、Python 42/42（352.63s）——同一套用例，两种实现，互为可平替。**
 
 > 换自己的实现只需改 `conftest.py` 里的 `_sidecar_cmd()`，套件本身不感知被测实现的语言与内部结构。
 
@@ -91,23 +91,32 @@ python conformance/run.py --tb=long            # 完整 traceback
 
 | 条款 | 状态 |
 |---|---|
-| `StepAction` 的 `next` / `retry` | **S3 范围**——参考实现只做单步；`finish` / `fail` / `suspend` 已覆盖（`next` 显式失败，不谎报完成） |
+| `StepAction` 的 `next` / `retry` | **后续里程碑**——参考实现只做单步；`finish` / `fail` / `suspend` 已覆盖（`next` 显式失败，不谎报完成） |
 | 工具名是否在本步声明内、入参是否携带执行标识 | **运行时规则**，平台侧在派发/执行前比对 step 声明拦截；已用行为级用例覆盖（见 `test_streaming.py`） |
-| 跨副本互斥（会话锁）、断点续跑 | **S3 范围**——需要多实例与共享 POSIX 存储 |
+| 跨副本互斥（会话锁）、断点续跑 | **后续里程碑**——需要多实例与共享 POSIX 存储 |
 | `format` 的语义校验 | 依赖工具链是否装 `rfc3339-validator`；契约已用 `pattern` 兜底，可强制 |
-| 平台回调走 HTTPS | **S3 范围**——Rust 侧手写 HTTP/1.1 客户端只做 `http://`；接 TLS 需换实现，接口不变 |
+| 平台回调走 HTTPS | **后续里程碑**——Rust 侧手写 HTTP/1.1 客户端只做 `http://`；接 TLS 需换实现，接口不变 |
 
 ---
 
 ## 接自己的 sidecar
 
-**只改一个地方**——`conftest.py` 里的 `SIDECAR_CMD`：
+**首选：零改代码**——用环境变量指到自己的可执行文件：
+
+```bash
+FDE_SIDECAR_BIN=/path/to/my-sidecar python conformance/run.py
+```
+
+套件会按 `--config <cfg> --work-root <dir>` 启动它，并从 stdout 等 `listening on <url>`。
+
+**否则只改一个地方**——`conftest.py` 里的 `_sidecar_cmd()`：
 
 ```python
-SIDECAR_CMD = lambda cfg_path: [
-    "cargo", "run", "--release", "-p", "agent-sidecar", "--", "--config", cfg_path
-]
+def _sidecar_cmd() -> list[str]:
+    return [sys.executable, "/path/to/my_sidecar.py"]
 ```
+
+返回的是**启动命令前缀**——套件会自己追加 `--config` / `--work-root`。
 
 被测实现需要满足：
 

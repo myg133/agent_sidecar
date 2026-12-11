@@ -58,7 +58,11 @@ pub struct AuditEvent {
     #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Error>,
     /// 事件发生时间（UTC）。平台侧落库时以自己的时钟为准，不依赖此字段排序。
-    #[serde(rename = "occurredAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "occurredAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub occurred_at: Option<String>,
 }
 
@@ -66,7 +70,11 @@ pub struct AuditEvent {
 pub struct AuditEventList {
     #[serde(rename = "items")]
     pub items: Vec<AuditEvent>,
-    #[serde(rename = "nextOffset", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextOffset",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_offset: Option<u64>,
 }
 
@@ -100,21 +108,41 @@ pub struct Runtime {
     /// 引擎标识（pi / codex / ...）。平台下发，sidecar 不得自行选择。
     #[serde(rename = "engine")]
     pub engine: String,
-    #[serde(rename = "engineVersion", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "engineVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub engine_version: Option<String>,
     #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     /// 平台签发的短期模型令牌（绑定 runId/attemptId/modelId 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得回传给 agent。
-    #[serde(rename = "modelToken", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "modelToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_token: Option<String>,
     /// 整个 attempt 的执行预算，跨步骤累计，先到者为准。
-    #[serde(rename = "budgetSeconds", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "budgetSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub budget_seconds: Option<u32>,
     /// 平台设定的绝对截止时间，涵盖排队。UTC 的 RFC3339 秒精度（…Z）。同时给出 pattern 是因为 format 在多数工具链里只是注解、不会被强制。
-    #[serde(rename = "deadlineAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "deadlineAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub deadline_at: Option<String>,
     /// sidecar 心跳间隔，必须小于平台租期。
-    #[serde(rename = "heartbeatIntervalSeconds", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "heartbeatIntervalSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub heartbeat_interval_seconds: Option<u32>,
     #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
@@ -137,9 +165,17 @@ pub struct Error {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
-    #[serde(rename = "inputTokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "inputTokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_tokens: Option<u64>,
-    #[serde(rename = "outputTokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "outputTokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output_tokens: Option<u64>,
     #[serde(rename = "cost", default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
@@ -168,14 +204,26 @@ pub enum SchemaSubsetType {
 pub struct SchemaSubset {
     #[serde(rename = "type")]
     pub r#type: SchemaSubsetType,
-    #[serde(rename = "description", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<String>,
-    #[serde(rename = "properties", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "properties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub properties: Option<HashMap<String, SchemaSubset>>,
     #[serde(rename = "required", default, skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
     /// 业务 schema 建议一律 false；模型产出稳定性依赖它。
-    #[serde(rename = "additionalProperties", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "additionalProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub additional_properties: Option<bool>,
     #[serde(rename = "items", default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<SchemaSubset>>,
@@ -285,19 +333,31 @@ pub struct CallbackEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 逻辑回调幂等键。重送沿用原 id 与原请求体。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     /// 文本增量或整段。粒度由 parser 决定，客户端不得假设逐字。
     #[serde(rename = "text", default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// 本轮结束原因；出现即表示不再有增量。
-    #[serde(rename = "stopReason", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "stopReason",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop_reason: Option<CallbackEventStopReason>,
     /// 引擎标识，首次出现时告知平台。
     #[serde(rename = "engine", default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// 引擎侧会话 id。平台据此持久化 binding（会话映射存平台侧，§3.17）。
-    #[serde(rename = "agentSessionId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "agentSessionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_session_id: Option<String>,
     /// provisional 表示该正文只是临时文本；完整结果仍以平台接收到的步骤输出为准（§3.14）。
     #[serde(rename = "display", default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +381,11 @@ pub struct CallbackEvent {
     #[serde(rename = "result", default, skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     /// suspended 表示平台已登记等待条件，sidecar 已清理并释放会话锁，run 保持可恢复。
-    #[serde(rename = "runtimeStatus", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "runtimeStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub runtime_status: Option<CallbackEventRuntimeStatus>,
 }
 
@@ -366,19 +430,31 @@ pub struct TurnEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 逻辑回调幂等键。重送沿用原 id 与原请求体。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     /// 文本增量或整段。粒度由 parser 决定，客户端不得假设逐字。
     #[serde(rename = "text", default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// 本轮结束原因；出现即表示不再有增量。
-    #[serde(rename = "stopReason", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "stopReason",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop_reason: Option<TurnEventStopReason>,
     /// 引擎标识，首次出现时告知平台。
     #[serde(rename = "engine", default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// 引擎侧会话 id。平台据此持久化 binding（会话映射存平台侧，§3.17）。
-    #[serde(rename = "agentSessionId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "agentSessionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_session_id: Option<String>,
     /// provisional 表示该正文只是临时文本；完整结果仍以平台接收到的步骤输出为准（§3.14）。
     #[serde(rename = "display", default, skip_serializing_if = "Option::is_none")]
@@ -412,7 +488,11 @@ pub struct StepCompletedEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 本次逻辑回调的幂等键；回执丢失时重送原 id，平台重放已提交的决定。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     /// missing_output=引擎结束但未交付合法输出，由平台决定重试或失败。
     #[serde(rename = "status")]
@@ -444,7 +524,11 @@ pub struct ToolCallEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 本次逻辑回调的幂等键。重送沿用原 id 与原请求体。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     /// 必须是当前 step 声明过的工具名。工具执行引用仅在平台注册表内解析。
     #[serde(rename = "toolName")]
@@ -469,7 +553,11 @@ pub struct ToolResultEvent {
     pub step_run_id: Option<Id>,
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     #[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Id>,
@@ -499,7 +587,11 @@ pub struct HeartbeatEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 逻辑回调幂等键；重复心跳不重复续租（平台按已保存状态幂等确认）。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
 }
 
@@ -534,7 +626,11 @@ pub struct SettledEvent {
     #[serde(rename = "traceId", default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<Id>,
     /// 逻辑回调幂等键。清理后允许短暂继续重送，平台按已保存状态幂等确认。
-    #[serde(rename = "callbackId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "callbackId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub callback_id: Option<Id>,
     /// suspended 表示平台已登记等待条件，sidecar 已清理并释放会话锁，run 保持可恢复。
     #[serde(rename = "runtimeStatus")]
@@ -565,7 +661,11 @@ pub struct HeartbeatReceipt {
     #[serde(rename = "command")]
     pub command: HeartbeatReceiptCommand,
     /// 本次续租的到期时间（UTC，RFC3339 秒精度）。租约必须落在未来；同时给出 pattern 是因为 format 在多数工具链里只是注解、不会被强制。
-    #[serde(rename = "leaseUntil", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "leaseUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lease_until: Option<String>,
 }
 
@@ -633,9 +733,17 @@ pub struct CallbackReceipt {
     pub result: Option<serde_json::Value>,
     #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Error>,
-    #[serde(rename = "stepAction", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "stepAction",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub step_action: Option<StepAction>,
-    #[serde(rename = "leaseUntil", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "leaseUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lease_until: Option<String>,
     #[serde(rename = "command", default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CallbackReceiptCommand>,
@@ -671,11 +779,19 @@ pub struct RunView {
     pub session_id: Option<Id>,
     #[serde(rename = "status")]
     pub status: RunViewStatus,
-    #[serde(rename = "leaseUntil", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "leaseUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lease_until: Option<String>,
     #[serde(rename = "engine", default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
-    #[serde(rename = "agentSessionId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "agentSessionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub agent_session_id: Option<String>,
     /// 引擎进程 PID（运维与孤儿回收用）。
     #[serde(rename = "pid", default, skip_serializing_if = "Option::is_none")]
@@ -712,7 +828,11 @@ pub struct EngineCapability {
     /// pi | codex | raw_text
     #[serde(rename = "parser", default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
-    #[serde(rename = "supportsResume", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "supportsResume",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub supports_resume: Option<bool>,
 }
 
@@ -747,9 +867,17 @@ pub enum StepSpecDisplay {
 /// 本步的重试策略（平台侧裁决）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepSpecRetry {
-    #[serde(rename = "maxAttempts", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "maxAttempts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_attempts: Option<u32>,
-    #[serde(rename = "backoffSeconds", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "backoffSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub backoff_seconds: Option<u32>,
 }
 
@@ -771,7 +899,11 @@ pub struct StepSpec {
     /// 结构化输入。平台先按 inputSchema 校验再下发。
     #[serde(rename = "input", default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
-    #[serde(rename = "inputSchema", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "inputSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_schema: Option<SchemaDocument>,
     /// 本步可用的业务工具。引擎侧按此声明注册同名工具。
     #[serde(rename = "tools")]
@@ -783,7 +915,11 @@ pub struct StepSpec {
     #[serde(rename = "display", default, skip_serializing_if = "Option::is_none")]
     pub display: Option<StepSpecDisplay>,
     /// 显式允许的 sidecar 本地工具。受平台授权资源根与沙箱限制；不自动继承引擎内置工具。
-    #[serde(rename = "localTools", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "localTools",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub local_tools: Option<Vec<String>>,
     /// 本步的重试策略（平台侧裁决）。
     #[serde(rename = "retry", default, skip_serializing_if = "Option::is_none")]
@@ -867,12 +1003,24 @@ pub enum Scope {
 /// 给模型看的附加标注（只读提示、幂等提示等）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpecAnnotations {
-    #[serde(rename = "readOnlyHint", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "readOnlyHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub read_only_hint: Option<bool>,
-    #[serde(rename = "idempotentHint", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "idempotentHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub idempotent_hint: Option<bool>,
     /// 标注破坏性操作。仅作提示，不构成授权——授权由 minTrust 与目录过滤决定。
-    #[serde(rename = "destructiveHint", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "destructiveHint",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub destructive_hint: Option<bool>,
 }
 
@@ -892,7 +1040,11 @@ pub struct ToolSpec {
     pub scope: Scope,
     #[serde(rename = "inputSchema")]
     pub input_schema: SchemaDocument,
-    #[serde(rename = "outputSchema", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "outputSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output_schema: Option<SchemaDocument>,
     /// 执行该工具所需的最低信任度。低于此值的会话在目录中看不到它。
     #[serde(rename = "minTrust")]
@@ -901,7 +1053,11 @@ pub struct ToolSpec {
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u32>,
     /// 给模型看的附加标注（只读提示、幂等提示等）。
-    #[serde(rename = "annotations", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "annotations",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub annotations: Option<ToolSpecAnnotations>,
 }
 

@@ -35,6 +35,9 @@
 | 2026-12-11 | `TurnEvent` / `HeartbeatEvent` / `SettledEvent` 三个分支补声明 `callbackId`；`HeartbeatEvent` 补 `stepRunId` / `sessionId` | **S1 一致性套件抓到**：这三个分支的 `additionalProperties:false` 会把 sidecar 实际发出的 `callbackId` 判为非法字段 |
 | 2026-12-11 | `ToolResultEvent` 补声明 `sessionId`；注明它走 `tool_call` 的 HTTP 响应体（平台 → sidecar 方向） | 同上 |
 | 2026-12-11 | `Runtime.deadlineAt` / `HeartbeatReceipt.leaseUntil` 补 `pattern`（UTC RFC3339 秒精度） | **S1 负例抓到**：`format: date-time` 在多数工具链里只是**注解**、不被强制（jsonschema 默认不校验 `format`，且需额外装 `rfc3339-validator` 才有 `date-time` 检查器），`"not-a-time"` 能混过 |
+| 2026-12-11 | `RunView` 补可选字段 `pid`（integer，0..4294967295）；`Capabilities.protocolVersions` 的项与 `Limits` 三个整数补上下界 | **S3 契约代码生成**暴露：无界 integer 生成不出稳定 Rust 类型，补上下界后生成 `u32`；`pid` 是排查孤儿进程必需的观测字段 |
+| 2026-12-11 | 新增 `$defs/SchemaDocument`（不透明 JSON，`x-rust-type: serde_json::Value`）；`ToolSpec.inputSchema` / `ToolSpec.outputSchema` / `StepSpec.inputSchema` / `StepSpec.outputSchema` 四个用法点由 `SchemaSubset` 改为 `SchemaDocument`（`SchemaSubset` 保留为「子集规则」定义，仍照常生成） | **S3 契约代码生成**暴露：用户提供的 schema 文档是**不透明 JSON**，强生成固定结构会让 SDK 侧无法表达；「必须落在子集内」改由**发布期**校验器把关（`validate.py` + `Capabilities.schemaKeywords`），运行期不再强校验结构 |
+| 2026-12-11 | `events.schema.json` 补 `x-rust-name: CallbackEvent`（生成器注解，不影响线格式） | S3 生成器需要稳定的 Rust 类型名，不从文件名/标题推断 |
 
 > 结论：**sidecar → 平台的每一条消息都是逻辑回调，都带幂等键**；契约必须与之对齐。
 > 另：**关键约束不能只写在 `format` 里**——要可强制就得给 `pattern`。

@@ -29,7 +29,13 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => config = Some(it.next().ok_or("--config 缺参数")?),
-            "--port" => port = it.next().ok_or("--port 缺参数")?.parse().map_err(|_| "--port 非法")?,
+            "--port" => {
+                port = it
+                    .next()
+                    .ok_or("--port 缺参数")?
+                    .parse()
+                    .map_err(|_| "--port 非法")?
+            }
             "--work-root" => work_root = Some(it.next().ok_or("--work-root 缺参数")?),
             other => return Err(format!("未知参数: {other}")),
         }

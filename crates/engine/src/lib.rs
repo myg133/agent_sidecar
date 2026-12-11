@@ -58,7 +58,8 @@ impl Parser for PiParser {
             }
             "message_end" => {
                 let msg = rec.get("message");
-                if let Some(content) = msg.and_then(|m| m.get("content")).and_then(Value::as_array) {
+                if let Some(content) = msg.and_then(|m| m.get("content")).and_then(Value::as_array)
+                {
                     let text: String = content
                         .iter()
                         .filter_map(|c| c.get("text").and_then(Value::as_str))
@@ -122,8 +123,15 @@ impl Parser for CodexParser {
                 let item = rec.get("item");
                 if let Some(item) = item {
                     if item.get("type").and_then(Value::as_str) == Some("mcp_tool_call") {
-                        let tool_name = item.get("tool").and_then(Value::as_str).unwrap_or("").to_string();
-                        let args = item.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
+                        let tool_name = item
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let args = item
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(Value::Object(Default::default()));
                         self.tool_calls.push(ToolCall { tool_name, args });
                     }
                 }
@@ -182,7 +190,8 @@ mod tests {
     #[test]
     fn pi_parses_session_id_and_deltas() {
         let mut p = PiParser::default();
-        p.feed(r#"{"type":"session","version":3,"id":"sess-1"}"#).unwrap();
+        p.feed(r#"{"type":"session","version":3,"id":"sess-1"}"#)
+            .unwrap();
         assert_eq!(p.agent_session_id(), Some("sess-1"));
         let evs = p
             .feed(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"你好"}}"#)
@@ -196,14 +205,16 @@ mod tests {
         p.feed(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"ok\"}"}]}}"#)
             .unwrap();
         assert_eq!(p.output_text(), Some("{\"summary\":\"ok\"}"));
-        p.feed(r#"{"type":"agent_settled","aborted":false}"#).unwrap();
+        p.feed(r#"{"type":"agent_settled","aborted":false}"#)
+            .unwrap();
         assert!(p.finished());
     }
 
     #[test]
     fn codex_has_no_token_delta_and_captures_tool_call() {
         let mut p = CodexParser::default();
-        p.feed(r#"{"type":"thread.started","thread_id":"th-1"}"#).unwrap();
+        p.feed(r#"{"type":"thread.started","thread_id":"th-1"}"#)
+            .unwrap();
         assert_eq!(p.agent_session_id(), Some("th-1"));
         p.feed(r#"{"type":"item.started","item":{"id":"i1","type":"mcp_tool_call","server":"platform","tool":"read_customer","arguments":{"customerId":"c1"},"status":"in_progress"}}"#)
             .unwrap();
@@ -232,6 +243,9 @@ mod tests {
     #[test]
     fn missing_type_is_an_error() {
         let mut p = CodexParser::default();
-        assert!(matches!(p.feed(r#"{"foo":1}"#), Err(ParseError::MissingType)));
+        assert!(matches!(
+            p.feed(r#"{"foo":1}"#),
+            Err(ParseError::MissingType)
+        ));
     }
 }

@@ -2,7 +2,7 @@
 
 **S2 的目标**：用 Rust 实现一个符合 L1 契约的 sidecar，并让**同一套 42 个一致性用例**对它同样为绿——这才是「可平替」成立的证明。
 
-当前状态：**42/42 全绿**（`387.96s`），25 个 Rust 单测全绿。
+当前状态：**42/42 全绿**（本轮实测 349.90s），**28 个 Rust 单测全绿**。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ```
 crates/
-├── contracts/     L1 协议的类型（对应 contracts/spec/**）
+├── contracts/     L1 协议类型：生成物 generated.rs + 手写桥 lib.rs
 ├── core/          纯逻辑：时间、标识、引擎抽象、平台回调客户端（零业务 IO）
 ├── engine/        pi / codex 两种 JSONL parser
 ├── lifecycle/     工作目录隔离、KillAll、孤儿回收（含跨平台存活探测）
@@ -47,7 +47,7 @@ target/release/agent-sidecar \
 
 ## 依赖
 
-刻意保持精简：`tokio`（运行时/进程/网络）、`axum`（HTTP 服务）、`serde`/`serde_json`（JSON）、`thiserror`、`tracing`。
+刻意保持精简：**各 crate 的直接依赖只有** `tokio`（运行时/进程/网络）、`axum`（HTTP 服务）、`serde`/`serde_json`（JSON）、`thiserror`。（工作区 Cargo.toml 里另声明了 `tracing`/`tracing-subscriber`，但没有任何 crate 引用它们。）
 
 **没有引入**：HTTP 客户端库（手写最小实现）、时间库（手写 RFC3339）、UUID 库（手写 xorshift 混合）、Protobuf（协议面走 JSON）。
 
@@ -58,11 +58,12 @@ target/release/agent-sidecar \
 | 项 | 状态 |
 |---|---|
 | 平台回调走 HTTPS | **不支持**——手写客户端只做 `http://`；换 TLS 实现即可，接口不变 |
-| 多步推进（`StepAction.next`） | **S3 范围**——参考实现只做单步；`next` 会显式失败而不是谎报完成 |
-| 断点续跑 | **S3 范围**——无状态模型要求平台重派新 attempt |
-| 跨副本会话锁 | **S3 范围**——需要共享 POSIX 存储与分布式锁 |
-| 契约类型 codegen | **S3 范围**——`crates/contracts` 目前是手写类型（已覆盖 schema 全部字段）；一致性套件逐条校验消息，保证它与 schema 不漂移 |
+| 多步推进（`StepAction.next`） | **后续里程碑**——参考实现只做单步；`next` 会显式失败而不是谎报完成 |
+| 断点续跑 | **后续里程碑**——无状态模型要求平台重派新 attempt |
+| 跨副本会话锁 | **后续里程碑**——需要共享 POSIX 存储与分布式锁 |
+| 契约类型 codegen | **已实现**——`crates/contracts/src/generated.rs` 由 `contracts/tools/gen-rust.py` 从 `contracts/spec/**` 生成（带 `DO NOT EDIT` 头），CI 用 `--check` 检测漂移；手写部分只剩 `lib.rs` 里的便捷构造与别名 |
 | 并发配额 | 已在 `/v1/admin/limits` 暴露，但**尚未真正参与调度**（只报不拦） |
+| Rust 工具链版本 | CI 钉在 **1.96.0**——`generated.rs` 由生成器经 rustfmt 产出，rustfmt 版本漂移会让 `gen-rust.py --check` 误报漂移 |
 
 ## 被一致性套件抓到的 Rust 侧缺陷（留档）
 

@@ -3,10 +3,10 @@
 每个用例都会拿到：
 
 - ``platform`` —— 扮演平台的 HTTP 桩（接收 sidecar 回调）
-- ``sidecar``  —— 被测 sidecar（**默认是 Rust 参考实现**；换实现只需改下面的 ``SIDECAR_CMD``）
+- ``sidecar``  —— 被测 sidecar（**默认是 Rust 参考实现**；换实现用 ``FDE_SIDECAR_BIN`` 或改下面的 ``_sidecar_cmd()``）
 - ``client``   —— 平台侧客户端
 
-**换实现只改一个地方**：``SIDECAR_CMD``。套件本身不感知被测实现的语言与内部结构——
+**换实现只改一个地方**：``_sidecar_cmd()``（或直接设 ``FDE_SIDECAR_BIN``）。套件本身不感知被测实现的语言与内部结构——
 它只通过 HTTP 与被测实现交互。
 
 环境变量：
@@ -53,7 +53,7 @@ def _sidecar_cmd() -> list[str]:
     if not os.path.exists(bin_path):
         pytest.fail(
             f"找不到 Rust sidecar 二进制：{bin_path}\n"
-            "请先构建：cargo build --release --manifest-path packages/agent-sidecar/Cargo.toml\n"
+            f"请先构建：cargo build --release --manifest-path {os.path.join(RUST_ROOT, 'Cargo.toml')}\n"
             "（或设 FDE_SIDECAR=python 用 Python 参考实现跑）",
             pytrace=False,
         )
