@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 42/42、Python 42/42（Windows 本地 349.90s / 352.63s；Linux CI 16.90s / 17.96s）——同一套用例，两种实现，互为可平替。**
+**当前状态：Rust 46/46、Python 46/46（Windows 本地实测 505.61s / 480.81s；Linux CI 见 CI 日志）——同一套用例，两种实现，互为可平替。**
 
 > 换自己的实现只需改 `conftest.py` 里的 `_sidecar_cmd()`，套件本身不感知被测实现的语言与内部结构。
 
@@ -86,12 +86,13 @@ python conformance/run.py --tb=long            # 完整 traceback
 | `test_contract_strictness.py` | **门禁自身的严格性**：负例必须被拒绝（类型错、枚举外、必填缺、未声明字段、`protocolVersion` 不匹配、嵌套取值非法）；`ToolSpec` / `HeartbeatReceipt` 的形状与必填 |
 | `test_streaming.py` | 每条消息都符合 `events.schema.json`；**会话映射**（`agentSessionId` 上报给平台持久化）；**工具回路**（`tool_call` → 平台回执 → 引擎继续到 `step_completed`）；**结构化交付**（`submitted` + output 合 schema）；`missing_output` 不得被当作成功；**工具边界**（未声明的工具 / 入参携带执行标识 → 必须被拦下并给出错误码）；**心跳与租约**（sidecar 必须发心跳，平台回执的租约必须落在未来） |
 | `test_lifecycle.py` | 五种模式各自收敛到正确终态；**孤儿进程必须被回收**（跨平台存活探测） |
+| `test_multistep.py` | **多步推进**：平台回 `next`（带新 StepSpec）→ 继续跑下一步 → `settled{completed}`；平台回 `next` 但**不带** step → **显式失败**（不谎报完成）；平台回 `retry` → 用同样的步骤重跑（新的 `stepRunId`）；下一步**必须换新 `stepRunId`**（复用旧 id → 显式失败）；换步骤后**工具边界跟着新步骤的声明走** |
 
 ### 覆盖边界（诚实说明）
 
 | 条款 | 状态 |
 |---|---|
-| `StepAction` 的 `next` / `retry` | **后续里程碑**——参考实现只做单步；`finish` / `fail` / `suspend` 已覆盖（`next` 显式失败，不谎报完成） |
+| `StepAction` 的 `next` / `retry` | **已覆盖**——带下一步定义就继续跑下一步（同一 session/attempt，新的 `stepRunId`）；**不带定义必须显式失败**，不谎报完成（见 `test_multistep.py`） |
 | 工具名是否在本步声明内、入参是否携带执行标识 | **运行时规则**，平台侧在派发/执行前比对 step 声明拦截；已用行为级用例覆盖（见 `test_streaming.py`） |
 | 跨副本互斥（会话锁）、断点续跑 | **后续里程碑**——需要多实例与共享 POSIX 存储 |
 | `format` 的语义校验 | 依赖工具链是否装 `rfc3339-validator`；契约已用 `pattern` 兜底，可强制 |

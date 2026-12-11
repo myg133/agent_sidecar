@@ -54,6 +54,46 @@ def err(code: str, message: str, details: Any = None) -> dict:
     return {"error": e}
 
 
+# ── 步骤定义校验 ─────────────────────────────────────────────────────────
+
+_STEP_STR_FIELDS = ("stageId", "stepId", "stepRunId", "instruction")
+_TOOL_SCOPES = ("platform", "agent", "local")
+_TRUST_LEVELS = ("read", "act", "submit")
+
+
+def _normalize_step(raw: Any) -> dict | None:
+    """校验平台回执里的下一步定义。
+
+    对齐 Rust 侧 ``StepSpec`` 的反序列化要求（``serde_json::from_value::<StepSpec>``）：
+    四个标识字段必填且为字符串，``tools`` 必填且每项是合法 ``ToolSpec``，
+    ``outputSchema`` 必填。**不合规则返回 None**——调用方据此显式失败，不推进。
+    """
+    if not isinstance(raw, dict):
+        return None
+    for key in _STEP_STR_FIELDS:
+        if not isinstance(raw.get(key), str):
+            return None
+    tools = raw.get("tools")
+    if not isinstance(tools, list):
+        return None
+    for tool in tools:
+        if not isinstance(tool, dict):
+            return None
+        if not isinstance(tool.get("name"), str):
+            return None
+        if not isinstance(tool.get("description"), str):
+            return None
+        if tool.get("scope") not in _TOOL_SCOPES:
+            return None
+        if "inputSchema" not in tool:
+            return None
+        if tool.get("minTrust") not in _TRUST_LEVELS:
+            return None
+    if "outputSchema" not in raw:
+        return None
+    return dict(raw)
+
+
 # ── 引擎解析器：把外部 agent 的 JSONL 翻译成契约事件 ──────────────────────
 
 
@@ -153,7 +193,7 @@ class Run:
         self.proc: subprocess.Popen | None = None
         self.cancel_requested = False
         self.finished = False
-        self.binding_sent = False
+        self.bound_session_id: str | None = None  # 已上报给平台的 engine 会话 id
         self.timed_out = False
         self.lock = threading.Lock()
         self.pending: dict[str, threading.Event] = {}
@@ -268,27 +308,16 @@ class Sidecar:
 
     # ── 引擎驱动 ──
     def _drive(self, run: Run, engine_name: str) -> None:
-        cfg = self.engines[engine_name]
-        parser = PARSERS[cfg.get("parser", "pi")]()
-        cmd = list(cfg["command"])
-        try:
-            run.proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except Exception as exc:
-            self._settle(run, "failed", err("ENGINE_SPAWN_FAILED", str(exc)))
-            return
+        """引擎驱动（**attempt 级**）：多步推进时循环执行步骤。
 
-        run.status = "running"
+        **多步推进**：平台在 ``step_completed`` 回执里回 ``next`` / ``retry`` 时会带回
+        下一步的 ``StepSpec``；sidecar 换上新步骤继续跑——同一 ``sessionId``、同一
+        ``attemptId``、新的 ``stepRunId``。预算是 attempt 级的（跨步骤累计）。
+        """
+        cfg = self.engines[engine_name]
         deadline = self._deadline(run)
         budget = float(run.runtime.get("budgetSeconds") or 30)
         started = time.time()
-        tool_queue: list[dict] = []
 
         # 看门狗：预算与截止时间必须独立于「引擎是否还在吐字」而生效——
         # hang 模式下引擎永不输出，检查写在读行循环里就永远不会触发。
@@ -321,6 +350,45 @@ class Sidecar:
 
             threading.Thread(target=heartbeat_loop, daemon=True).start()
 
+        while True:
+            outcome = self._run_step(run, cfg, deadline, budget, started)
+            kind = outcome["kind"]
+            if kind == "advance":
+                # 换下一步：工具边界与 stepRunId 都跟着新步骤走
+                run.step = outcome["step"]
+                continue
+            if kind == "finish":
+                self._settle(run, "completed", None)
+            elif kind == "suspend":
+                # 平台已登记等待条件：sidecar 清理并释放会话锁，run 保持可恢复
+                self._settle(run, "suspended", None)
+            elif kind == "cancelled":
+                self._settle(run, "cancelled", None)
+            else:
+                self._settle(run, "failed", outcome.get("error"))
+            return
+
+    def _run_step(self, run: Run, cfg: dict, deadline: float, budget: float, started: float) -> dict:
+        """执行**一步**：拉起进程 → 解析 JSONL → 交付结构化结果 → 由平台裁决。"""
+        # 预算跨步骤累计：这一步可能已经没时间了——不得再拉起引擎
+        if time.time() > deadline or (time.time() - started) > budget:
+            return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
+
+        parser = PARSERS[cfg.get("parser", "pi")]()
+        cmd = list(cfg["command"])
+        try:
+            run.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except Exception as exc:
+            return {"kind": "fail", "error": err("ENGINE_SPAWN_FAILED", str(exc))}
+
+        run.status = "running"
         try:
             assert run.proc.stdout is not None
             for line in run.proc.stdout:
@@ -330,61 +398,53 @@ class Sidecar:
                 if run.cancel_requested:
                     break
                 if run.timed_out:
-                    self._settle(run, "failed", err("TIMEOUT", "执行超出预算或截止时间"))
-                    return
+                    return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
                 try:
                     events = parser.feed(line)
                 except ParseError as exc:
                     self._kill(run)
-                    self._settle(run, "failed", err("AGENT_OUTPUT_INVALID", str(exc)))
-                    return
-                # 会话绑定：首次拿到 engine 会话 id 时告知平台，由平台持久化 binding
-                if parser.agent_session_id and not run.binding_sent:
-                    run.binding_sent = True
-                    self._emit(run, "turn", {"engine": engine_name, "agentSessionId": parser.agent_session_id})
+                    return {"kind": "fail", "error": err("AGENT_OUTPUT_INVALID", str(exc))}
+                # 会话绑定：拿到 engine 会话 id 时告知平台，由平台持久化 binding
+                # （多步时每步是新引擎进程 → 会话 id 会变 → 变了就重新上报）
+                if parser.agent_session_id and run.bound_session_id != parser.agent_session_id:
+                    run.bound_session_id = parser.agent_session_id
+                    self._emit(run, "turn", {"engine": run.runtime.get("engine"), "agentSessionId": parser.agent_session_id})
                 for ev in events:
                     if ev["type"] == "text":
                         self._emit(run, "turn", {"text": ev["text"]})
-                for tc in parser.tool_calls:
-                    tool_queue.append(tc)
-                    parser.tool_calls = []
-                    # 工具边界：只能调用本步声明过的工具
+                tool_calls = parser.tool_calls
+                parser.tool_calls = []
+                for tc in tool_calls:
+                    # 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
                     declared = {t.get("name") for t in (run.step.get("tools") or [])}
                     if declared and tc["toolName"] not in declared:
-                        self._settle(run, "failed", err("TOOL_NOT_DECLARED", f"工具未在本步声明: {tc['toolName']}"))
-                        return
+                        return {"kind": "fail", "error": err("TOOL_NOT_DECLARED", f"工具未在本步声明: {tc['toolName']}")}
                     # 工具入参不得携带执行标识或回调地址（§3.13 铁律）
                     banned = {"runId", "attemptId", "stepRunId", "sessionId", "callbackId", "callbackUrl", "traceId"}
                     if banned & set((tc["args"] or {}).keys()):
-                        self._settle(run, "failed", err("TOOL_ARGS_FORBIDDEN", "工具入参携带了执行标识或回调地址"))
-                        return
+                        return {"kind": "fail", "error": err("TOOL_ARGS_FORBIDDEN", "工具入参携带了执行标识或回调地址")}
                     # tool_result 是**平台 → sidecar** 的回执，走 HTTP 响应体，不再反向发事件
                     reply = self._emit(run, "tool_call", {"toolName": tc["toolName"], "args": tc["args"]})
                     if reply is None:
                         self._kill(run)
-                        self._settle(run, "failed", err("PLATFORM_UNREACHABLE", "平台回调失败"))
-                        return
+                        return {"kind": "fail", "error": err("PLATFORM_UNREACHABLE", "平台回调失败")}
             rc = run.proc.wait(timeout=10) if run.proc else 0
             if run.cancel_requested:
-                self._settle(run, "cancelled", None)
-                return
+                return {"kind": "cancelled"}
             if run.timed_out:
-                self._settle(run, "failed", err("TIMEOUT", "执行超出预算或截止时间"))
-                return
+                return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
             if rc != 0:
-                self._settle(run, "failed", err("AGENT_EXIT_NONZERO", f"引擎退出码 {rc}"))
-                return
+                return {"kind": "fail", "error": err("AGENT_EXIT_NONZERO", f"引擎退出码 {rc}")}
             if not parser.finished:
-                self._settle(run, "failed", err("AGENT_OUTPUT_INVALID", "引擎未给出结束标志"))
-                return
+                return {"kind": "fail", "error": err("AGENT_OUTPUT_INVALID", "引擎未给出结束标志")}
             # 引擎正常结束 → 产出 step_completed，由平台裁决 next/retry/finish/fail/suspend
-            self._complete_step(run, parser)
+            return self._complete_step(run, parser)
         except subprocess.TimeoutExpired:
             self._kill(run)
-            self._settle(run, "failed", err("TIMEOUT", "引擎未在预期时间内结束"))
+            return {"kind": "fail", "error": err("TIMEOUT", "引擎未在预期时间内结束")}
         except Exception as exc:  # pragma: no cover - 兜底
             self._kill(run)
-            self._settle(run, "failed", err("INTERNAL", str(exc)))
+            return {"kind": "fail", "error": err("INTERNAL", str(exc))}
 
     def _deadline(self, run: Run) -> float:
         raw = run.runtime.get("deadlineAt")
@@ -396,8 +456,12 @@ class Sidecar:
         except Exception:
             return time.time() + 3600
 
-    def _complete_step(self, run: Run, parser: Any) -> None:
-        """交付一步的结构化结果，交由平台裁决——这是系统流程与 agent 流程的唯一交接点。"""
+    def _complete_step(self, run: Run, parser: Any) -> dict:
+        """交付一步的结构化结果，交由平台裁决——这是系统流程与 agent 流程的唯一交接点。
+
+        裁决为 ``next`` / ``retry`` 时，回执里必须带下一步的 ``StepSpec``：
+        带了就继续执行下一步（换新 ``stepRunId``），没带就**显式失败**——不得谎报完成。
+        """
         text = parser.output_text
         status = "missing_output"
         output: Any = None
@@ -411,20 +475,43 @@ class Sidecar:
         if output is not None:
             payload["output"] = output
         reply = self._emit(run, "step_completed", payload)
-        action = (reply or {}).get("stepAction") or {}
-        act = action.get("action", "finish")
+        action = (reply or {}).get("stepAction")
+        if not isinstance(action, dict):
+            # 平台没给裁决 → 按 finish 收尾（既有语义）
+            return {"kind": "finish"}
+        act = action.get("action")
+        if act in ("next", "retry"):
+            retry = act == "retry"
+            raw_step = action.get("step")
+            if not isinstance(raw_step, dict):
+                # 没带下一步定义 → 显式失败（不谎报完成）
+                return {
+                    "kind": "fail",
+                    "error": err(
+                        "STEP_RETRY_MISSING_STEP" if retry else "STEP_NEXT_UNSUPPORTED",
+                        "平台要求 retry 但回执未带步骤定义（step）" if retry
+                        else "平台要求 next 但回执未带下一步定义（step）",
+                    ),
+                }
+            step = _normalize_step(raw_step)
+            if step is None:
+                return {"kind": "fail", "error": err("STEP_SPEC_INVALID", "平台回执里的步骤定义不合法")}
+            current = run.step or {}
+            if step["stepRunId"] == current.get("stepRunId"):
+                return {
+                    "kind": "fail",
+                    "error": err(
+                        "STEP_RUN_ID_REUSED",
+                        "下一步的 stepRunId 必须换新（契约：下一步/业务重试/中断恢复均分配新 id）",
+                    ),
+                }
+            return {"kind": "advance", "step": step}
         if act == "fail":
-            self._settle(run, "failed", err("STEP_FAILED", "平台裁决该步骤失败"))
-        elif act == "retry":
-            self._settle(run, "failed", err("STEP_RETRY_REQUESTED", "平台要求重试（参考实现未实现多步重试）"))
-        elif act == "suspend":
-            # 平台已登记等待条件：sidecar 清理并释放会话锁，run 保持可恢复
-            self._settle(run, "suspended", None)
-        elif act == "next":
-            # 平台要继续下一步；参考实现只做单步——**不得静默当成完成**
-            self._settle(run, "failed", err("STEP_NEXT_UNSUPPORTED", "参考实现未实现多步推进"))
-        else:
-            self._settle(run, "completed", None)
+            return {"kind": "fail", "error": err("STEP_FAILED", "平台裁决该步骤失败")}
+        if act == "suspend":
+            return {"kind": "suspend"}
+        # 未知取值按 finish 处理：契约 §9 要求消费方容忍未知枚举值
+        return {"kind": "finish"}
 
     def _kill(self, run: Run) -> None:
         proc = run.proc

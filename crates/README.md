@@ -1,8 +1,8 @@
 # Rust 参考实现（agent-sidecar）
 
-**S2 的目标**：用 Rust 实现一个符合 L1 契约的 sidecar，并让**同一套 42 个一致性用例**对它同样为绿——这才是「可平替」成立的证明。
+**S2 的目标**：用 Rust 实现一个符合 L1 契约的 sidecar，并让**同一套 46 个一致性用例**对它同样为绿——这才是「可平替」成立的证明。
 
-当前状态：**42/42 全绿**（Windows 本地实测 349.90s；Linux CI 实测 16.90s——进程创建/回收在 Windows 上贵得多），**28 个 Rust 单测全绿**。
+当前状态：**46/46 全绿**（Windows 本地实测见 `conformance/README.md`；Linux CI 实测见 CI 日志），**28 个 Rust 单测全绿**。
 
 ---
 
@@ -42,7 +42,8 @@ target/release/agent-sidecar \
 | **UTC 解析** | `deadlineAt` 是 UTC；必须用 `calendar.timegm` 语义，**不能**用本地时间解释（东八区会早 8 小时 → 立刻超时） |
 | **回调重送** | 5xx/网络错误时用**同一请求体**（同一 `callbackId`）有界重试 |
 | **工具边界** | 只能调用本步 `step.tools` 声明过的工具；入参不得携带执行标识或回调地址 |
-| **平台裁决不谎报** | `suspend` → `settled{suspended}`；`next` → 显式 `STEP_NEXT_UNSUPPORTED`，**不得静默当成完成** |
+| **平台裁决不谎报** | `suspend` → `settled{suspended}`；`next` / `retry` **必须带下一步定义**——带了继续跑下一步，没带就**显式失败**（`STEP_NEXT_UNSUPPORTED` / `STEP_RETRY_MISSING_STEP`），**不得静默当成完成** |
+| **多步推进** | 平台回 `next` / `retry` 并带回 `StepSpec` → sidecar 换上新步骤继续跑：同一 `sessionId`、同一 `attemptId`、**新的 `stepRunId`**；预算是 attempt 级的（跨步骤累计） |
 | **平台回调客户端** | 手写最小 HTTP/1.1 客户端（仅 `http://`）；接 HTTPS 需换成带 TLS 的实现，**接口不变** |
 
 ## 依赖
@@ -58,12 +59,39 @@ target/release/agent-sidecar \
 | 项 | 状态 |
 |---|---|
 | 平台回调走 HTTPS | **不支持**——手写客户端只做 `http://`；换 TLS 实现即可，接口不变 |
-| 多步推进（`StepAction.next`） | **后续里程碑**——参考实现只做单步；`next` 会显式失败而不是谎报完成 |
+| 多步推进（`StepAction.next` / `retry`） | **已实现**——见下节「多步推进」 |
+| 多步之间的引擎会话复用 | **未实现**——每步拉起**新**引擎进程（不续跑旧会话），engine 会话 id 变了就重新上报给平台；真正的会话续跑依赖引擎侧的 resume 能力 |
 | 断点续跑 | **后续里程碑**——无状态模型要求平台重派新 attempt |
 | 跨副本会话锁 | **后续里程碑**——需要共享 POSIX 存储与分布式锁 |
 | 契约类型 codegen | **已实现**——`crates/contracts/src/generated.rs` 由 `contracts/tools/gen-rust.py` 从 `contracts/spec/**` 生成（带 `DO NOT EDIT` 头），CI 用 `--check` 检测漂移；手写部分只剩 `lib.rs` 里的便捷构造与别名 |
 | 并发配额 | 已在 `/v1/admin/limits` 暴露，但**尚未真正参与调度**（只报不拦） |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——`generated.rs` 由生成器经 rustfmt 产出，rustfmt 版本漂移会让 `gen-rust.py --check` 误报漂移 |
+
+## 多步推进（`StepAction.next` / `retry`）
+
+平台在 `step_completed` 的回执里裁决这一步之后做什么。sidecar 的处理规则：
+
+| 裁决 | 回执带 `step`？ | sidecar 的行为 |
+|---|---|---|
+| `finish` | — | `settled{completed}` |
+| `fail` | — | `settled{failed}`，错误码 `STEP_FAILED` |
+| `suspend` | — | `settled{suspended}`（run 保持可恢复） |
+| `next` | ✅ | 换上新步骤继续跑（业务的下一步） |
+| `next` | ❌ | `settled{failed}`，`STEP_NEXT_UNSUPPORTED`——**不谎报完成** |
+| `retry` | ✅ | 用**同一步**重跑（新的 `stepRunId`） |
+| `retry` | ❌ | `settled{failed}`，`STEP_RETRY_MISSING_STEP`——**不谎报完成** |
+| 未知取值 | — | 按 `finish` 处理（契约 §9：消费方须容忍未知枚举值） |
+
+推进时的两条硬规则：
+
+1. **`stepRunId` 必须换新**（契约 `StepSpec.stepRunId`：「下一步、业务重试、中断恢复均分配新 id」）。平台复用了旧 id → `STEP_RUN_ID_REUSED`，显式失败；
+2. **预算是 attempt 级的**——契约 `Runtime.budgetSeconds` 写明「整个 attempt 的执行预算，**跨步骤累计**，先到者为准」，所以多步共用同一份预算与截止时间，而不是每步重新给一份。
+
+`next` 与 `retry` 在 sidecar 侧是**同一条路径**：跑回执里给的那一步，只是 `stepRunId` 必须换新。**「是同一步的重试还是业务的下一步」由平台说了算**——sidecar 不替平台猜系统流程（业务状态在平台侧）。
+
+`sessionId` 与 `attemptId` 在多步之间**不变**；信封里的 `stepRunId` 始终是**当前步骤**的（工具边界也跟着当前步骤的 `tools` 声明走）。
+
+> **为什么不用生成物的 `StepAction` 反序列化**：它带 `step` 字段，一旦 step 定义不合法，整个反序列化就失败 → 裁决被当成「没有裁决」→ 静默按 `finish` 收尾——那是在谎报完成。所以实现只取 `action` 字段，下一步定义单独按 `StepSpec` 解析（解析失败 → `STEP_SPEC_INVALID`，显式失败）。
 
 ## 被一致性套件抓到的 Rust 侧缺陷（留档）
 
