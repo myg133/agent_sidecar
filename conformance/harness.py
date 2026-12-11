@@ -188,6 +188,8 @@ class PlatformStub:
         self.issued: list[dict] = []  # 平台已发出的回执（tool_result / StepAction / 心跳）
         self.tool_result = tool_result if tool_result is not None else {"ok": True}
         self.step_action = step_action
+        # 逐步裁决队列（多步推进用）：按顺序回给连续的 step_completed；出队后回落到 step_action
+        self.step_actions: list[dict] = []
         self.heartbeat_command = heartbeat_command
         self.lease_seconds = lease_seconds
         self.fail_first_n = fail_first_n  # 前 N 次回调返回 500，用于验「重送同 callbackId」
@@ -237,11 +239,27 @@ class PlatformStub:
         if kind == "tool_call":
             return {**base, "result": self.tool_result}
         if kind == "step_completed":
-            return {**base, "stepAction": {"action": self.step_action, "result": {}}}
+            # 逐步裁决队列（多步推进）：先出队，队列空了才回落到单一 action。
+            # **调用方持有 self._lock**——这里不能再加锁（threading.Lock 不可重入）。
+            action = (
+                self.step_actions.pop(0)
+                if self.step_actions
+                else {"action": self.step_action, "result": {}}
+            )
+            return {**base, "stepAction": action}
         if kind == "heartbeat":
             until = time.time() + self.lease_seconds
             return {**base, "command": self.heartbeat_command, "leaseUntil": _iso(until)}
         return {**base, "ack": True}
+
+    # ── 裁决编排（多步推进）──
+    def queue_step_actions(self, *actions: dict) -> None:
+        """排队逐步裁决：按顺序回给连续的 ``step_completed``。
+
+        每个 action 是契约里的 ``StepAction``（``{"action": ..., "step": ...}``）。
+        """
+        with self._lock:
+            self.step_actions.extend(actions)
 
     # ── 查询 ──
     def of_kind(self, kind: str, run_id: str | None = None) -> list[dict]:

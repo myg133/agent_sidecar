@@ -107,9 +107,9 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `fake_agent.py` —— 假 agent，5 种模式（normal / slow / hang / crash / badjson）× 2 种真实 JSONL 形态（pi / codex）
 - `harness.py` —— 平台侧桩（兼客户端 + 回调服务端）+ 契约校验器
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
-- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py`
+- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py`
 
-**当前状态：Rust 42/42、Python 参考实现 42/42。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 46/46、Python 参考实现 46/46。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -119,7 +119,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 项 | 状态 |
 |---|---|
 | 平台回调走 HTTPS | 手写 HTTP/1.1 客户端只做 `http://`；换 TLS 实现即可，**接口不变** |
-| 多步推进（`StepAction.next`） | 未实现——只做单步；`next` 显式失败而不是谎报完成 |
+| 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
 | 断点续跑 | 未实现——无状态模型要求平台重派新 attempt |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |

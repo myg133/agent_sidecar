@@ -250,7 +250,8 @@ def test_heartbeat_renews_lease_in_the_future(sidecar, platform):
         client.close()
 
 
-# ── 平台裁决的分支：suspend / next 不得被静默当成完成 ──
+# ── 平台裁决的分支：suspend / fail 不得被静默当成完成 ──
+# （`next` / `retry` 的多步推进用例在 test_multistep.py）
 
 
 def test_step_action_suspend_yields_suspended(sidecar, platform):
@@ -266,25 +267,6 @@ def test_step_action_suspend_yields_suspended(sidecar, platform):
         )
         settled = [m for m in msgs if m["kind"] == "settled" and m["runId"] == run_id][0]
         assert settled["runtimeStatus"] == "suspended"
-    finally:
-        client.close()
-
-
-def test_step_action_next_is_not_silently_completed(sidecar, platform):
-    """平台回 next（要继续下一步）→ 参考实现没实现多步，必须**显式失败**，不得谎报 completed。"""
-    platform.step_action = "next"
-    client = sidecar.start(mode="normal", fmt="pi")
-    try:
-        run_id = f"run_{uuid.uuid4().hex[:8]}"
-        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
-        msgs = platform.wait_for(
-            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
-            timeout=20,
-        )
-        settled = [m for m in msgs if m["kind"] == "settled" and m["runId"] == run_id][0]
-        assert settled["runtimeStatus"] != "completed", "平台要 next 却被静默当成完成"
-        assert settled["runtimeStatus"] == "failed"
-        assert settled.get("error", {}).get("code") == "STEP_NEXT_UNSUPPORTED"
     finally:
         client.close()
 

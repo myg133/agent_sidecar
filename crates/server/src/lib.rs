@@ -73,7 +73,8 @@ pub struct RunHandle {
     pub run_id: String,
     pub attempt_id: String,
     pub session_id: String,
-    pub step: StepSpec,
+    /// **当前**步骤的定义。多步推进时由平台回执里的 `step` 覆盖（每步换新 `stepRunId`）。
+    pub step: RwLock<StepSpec>,
     pub runtime: Runtime,
     pub status: RwLock<String>,
     pub cancel: AtomicBool,
@@ -86,15 +87,31 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
-    pub fn factory(&self) -> EventFactory {
+    /// 事件工厂：信封里的 `stepRunId` 始终是**当前步骤**的。
+    pub async fn factory(&self) -> EventFactory {
+        let step_run_id = self.step.read().await.step_run_id.clone();
         EventFactory::new(
             &self.run_id,
             &self.attempt_id,
-            Some(&self.step.step_run_id),
+            Some(&step_run_id),
             Some(&self.session_id),
             Some(&self.run_id),
         )
     }
+}
+
+/// 一步执行完之后的走向。
+enum StepOutcome {
+    /// 平台裁决结束（finish）。
+    Finish,
+    /// 平台裁决失败。
+    Fail(ProtocolError),
+    /// 平台登记了等待条件（suspend）。
+    Suspend,
+    /// 执行被取消。
+    Cancelled,
+    /// 平台要求继续：下一步的步骤定义（next / retry）。
+    Advance(Box<StepSpec>),
 }
 
 // ── sidecar 主体 ────────────────────────────────────────────────────────
@@ -221,7 +238,7 @@ impl Sidecar {
             run_id: req.run_id.clone(),
             attempt_id: req.attempt_id.clone(),
             session_id: req.session_id.clone(),
-            step: req.step.clone(),
+            step: RwLock::new(req.step.clone()),
             runtime: req.runtime.clone(),
             status: RwLock::new("dispatching".to_string()),
             cancel: AtomicBool::new(false),
@@ -255,20 +272,106 @@ impl Sidecar {
         (StatusCode::ACCEPTED, Json(receipt)).into_response()
     }
 
-    /// 引擎驱动：拉起进程 → 解析 JSONL → 按契约产出事件 → 回调平台。
+    /// 引擎驱动（**attempt 级**）：拉起进程 → 解析 JSONL → 按契约产出事件 → 回调平台。
+    ///
+    /// **多步推进**：平台在 `step_completed` 回执里回 `next` / `retry` 时会带回下一步的
+    /// `StepSpec`；sidecar 换上新步骤继续跑——同一 `sessionId`、同一 `attemptId`、
+    /// 新的 `stepRunId`。预算是 attempt 级的（契约 `Runtime.budgetSeconds`：
+    /// 「整个 attempt 的执行预算，跨步骤累计，先到者为准」），所以多步共用同一份
+    /// 预算与截止时间。
     async fn drive(self: Shared, handle: Arc<RunHandle>, engine_cfg: EngineConfig) {
-        let Some(mut parser) = agent_sidecar_engine::by_name(&engine_cfg.parser) else {
-            self.settle(
-                &handle,
-                "failed",
-                Some(ProtocolError::new(
-                    "UNKNOWN_PARSER",
-                    format!("未知 parser: {}", engine_cfg.parser),
-                )),
-                None,
-            )
-            .await;
+        let budget = handle.runtime.budget_seconds.unwrap_or(30) as i64;
+        let deadline = handle
+            .runtime
+            .deadline_at
+            .as_deref()
+            .and_then(time::parse_rfc3339)
+            .unwrap_or(i64::MAX);
+        let started = time::now_unix();
+
+        // 心跳：整个 attempt 一条线程（步骤换了，心跳里的 stepRunId 跟着换）
+        Self::spawn_heartbeat(&self, &handle);
+
+        loop {
+            match self
+                .run_step(&handle, &engine_cfg, budget, deadline, started)
+                .await
+            {
+                StepOutcome::Finish => {
+                    self.settle(&handle, "completed", None, None).await;
+                    return;
+                }
+                StepOutcome::Fail(error) => {
+                    self.settle(&handle, "failed", Some(error), None).await;
+                    return;
+                }
+                StepOutcome::Suspend => {
+                    self.settle(&handle, "suspended", None, None).await;
+                    return;
+                }
+                StepOutcome::Cancelled => {
+                    self.settle(&handle, "cancelled", None, None).await;
+                    return;
+                }
+                StepOutcome::Advance(step) => {
+                    // 换下一步：工具边界与 stepRunId 都跟着新步骤走
+                    *handle.step.write().await = *step;
+                }
+            }
+        }
+    }
+
+    /// 心跳：租约由平台持有，sidecar 只能申请续租（整个 attempt 一条线程）。
+    fn spawn_heartbeat(sidecar: &Shared, handle: &Arc<RunHandle>) {
+        let hb_interval = handle.runtime.heartbeat_interval_seconds.unwrap_or(0);
+        if hb_interval == 0 {
             return;
+        }
+        let hb_sidecar = sidecar.clone();
+        let hb_handle = handle.clone();
+        tokio::spawn(async move {
+            let secs = Duration::from_secs(hb_interval as u64);
+            loop {
+                tokio::time::sleep(secs).await;
+                if hb_handle.finished.load(Ordering::SeqCst)
+                    || hb_handle.cancel.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                let ev = hb_handle.factory().await.event(EventKind::Heartbeat);
+                let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
+                if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload).await {
+                    if let Some(v) = resp.json() {
+                        if v.get("command").and_then(Value::as_str) == Some("stop") {
+                            hb_handle.cancel.store(true, Ordering::SeqCst);
+                            hb_sidecar.kill_child(&hb_handle).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// 执行**一步**：拉起进程 → 解析 JSONL → 交付结构化结果 → 由平台裁决。
+    async fn run_step(
+        self: &Shared,
+        handle: &Arc<RunHandle>,
+        engine_cfg: &EngineConfig,
+        budget: i64,
+        deadline: i64,
+        started: i64,
+    ) -> StepOutcome {
+        // 预算跨步骤累计：这一步可能已经没时间了——不得再拉起引擎
+        let now = time::now_unix();
+        if now > deadline || now - started > budget {
+            return StepOutcome::Fail(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间"));
+        }
+        let Some(mut parser) = agent_sidecar_engine::by_name(&engine_cfg.parser) else {
+            return StepOutcome::Fail(ProtocolError::new(
+                "UNKNOWN_PARSER",
+                format!("未知 parser: {}", engine_cfg.parser),
+            ));
         };
 
         let mut cmd = Command::new(&engine_cfg.command[0]);
@@ -282,14 +385,7 @@ impl Sidecar {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.settle(
-                    &handle,
-                    "failed",
-                    Some(ProtocolError::new("ENGINE_SPAWN_FAILED", e.to_string())),
-                    None,
-                )
-                .await;
-                return;
+                return StepOutcome::Fail(ProtocolError::new("ENGINE_SPAWN_FAILED", e.to_string()));
             }
         };
         let pid = child.id().unwrap_or(0);
@@ -310,61 +406,16 @@ impl Sidecar {
         );
         *handle.status.write().await = "running".to_string();
 
-        // 心跳：租约由平台持有，sidecar 只能申请续租
-        let hb_interval = handle.runtime.heartbeat_interval_seconds.unwrap_or(0);
-        if hb_interval > 0 {
-            let hb_sidecar = self.clone();
-            let hb_handle = handle.clone();
-            tokio::spawn(async move {
-                let secs = Duration::from_secs(hb_interval as u64);
-                loop {
-                    tokio::time::sleep(secs).await;
-                    if hb_handle.finished.load(Ordering::SeqCst)
-                        || hb_handle.cancel.load(Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    let ev = hb_handle.factory().event(EventKind::Heartbeat);
-                    let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                    if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload).await {
-                        if let Some(v) = resp.json() {
-                            if v.get("command").and_then(Value::as_str) == Some("stop") {
-                                hb_handle.cancel.store(true, Ordering::SeqCst);
-                                hb_sidecar.kill_child(&hb_handle).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        // 预算与截止时间
-        let budget = handle.runtime.budget_seconds.unwrap_or(30) as i64;
-        let deadline = handle
-            .runtime
-            .deadline_at
-            .as_deref()
-            .and_then(time::parse_rfc3339)
-            .unwrap_or(i64::MAX);
-        let started = time::now_unix();
-
         let stdout = {
             let mut slot = handle.child.lock().await;
             slot.as_mut().and_then(|c| c.stdout.take())
         };
         let Some(stdout) = stdout else {
-            self.settle(
-                &handle,
-                "failed",
-                Some(ProtocolError::new(
-                    "ENGINE_SPAWN_FAILED",
-                    "无法取得引擎 stdout",
-                )),
-                None,
-            )
-            .await;
-            return;
+            self.kill_child(handle).await;
+            return StepOutcome::Fail(ProtocolError::new(
+                "ENGINE_SPAWN_FAILED",
+                "无法取得引擎 stdout",
+            ));
         };
         let mut lines = BufReader::new(stdout).lines();
 
@@ -374,15 +425,8 @@ impl Sidecar {
             }
             let now = time::now_unix();
             if now > deadline || now - started > budget {
-                self.kill_child(&handle).await;
-                self.settle(
-                    &handle,
-                    "failed",
-                    Some(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间")),
-                    None,
-                )
-                .await;
-                return;
+                self.kill_child(handle).await;
+                return StepOutcome::Fail(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间"));
             }
             let remaining = (deadline.min(started + budget) - now).max(1) as u64;
             let next =
@@ -390,15 +434,11 @@ impl Sidecar {
             let line = match next {
                 Err(_) => {
                     // 读超时：引擎长时间无输出
-                    self.kill_child(&handle).await;
-                    self.settle(
-                        &handle,
-                        "failed",
-                        Some(ProtocolError::new("TIMEOUT", "引擎长时间无输出，已终止")),
-                        None,
-                    )
-                    .await;
-                    return;
+                    self.kill_child(handle).await;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "TIMEOUT",
+                        "引擎长时间无输出，已终止",
+                    ));
                 }
                 Ok(Ok(None)) => break, // EOF
                 Ok(Err(_)) => break,   // 读错误
@@ -412,56 +452,52 @@ impl Sidecar {
             let events = match parser.feed(line) {
                 Ok(evs) => evs,
                 Err(e) => {
-                    self.kill_child(&handle).await;
-                    self.settle(
-                        &handle,
-                        "failed",
-                        Some(ProtocolError::new("AGENT_OUTPUT_INVALID", e.to_string())),
-                        None,
-                    )
-                    .await;
-                    return;
+                    self.kill_child(handle).await;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "AGENT_OUTPUT_INVALID",
+                        e.to_string(),
+                    ));
                 }
             };
 
-            // 会话绑定：首次拿到 engine 会话 id 时告知平台，由平台持久化 binding
+            // 会话绑定：拿到 engine 会话 id 时告知平台，由平台持久化 binding
+            // （多步时每步是新引擎进程 → 会话 id 会变 → 变了就重新上报）
             if let Some(sid) = parser.agent_session_id() {
-                let already = handle.agent_session_id.read().await.is_some();
+                let already = handle.agent_session_id.read().await.as_deref() == Some(sid);
                 if !already {
                     *handle.agent_session_id.write().await = Some(sid.to_string());
-                    let mut ev = handle.factory().event(EventKind::Turn);
+                    let mut ev = handle.factory().await.event(EventKind::Turn);
                     ev.engine = Some(handle.runtime.engine.clone());
                     ev.agent_session_id = Some(sid.to_string());
                     let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                    self.emit(&handle, &payload).await;
+                    self.emit(handle, &payload).await;
                 }
             }
 
             for ev in events {
                 let agent_sidecar_core::EngineEvent::Text(text) = ev;
-                let mut e = handle.factory().event(EventKind::Turn);
+                let mut e = handle.factory().await.event(EventKind::Turn);
                 e.text = Some(text);
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                self.emit(&handle, &payload).await;
+                self.emit(handle, &payload).await;
             }
 
             for tc in parser.take_tool_calls() {
-                // 工具边界：只能调用本步声明过的工具
-                let declared: Vec<String> =
-                    handle.step.tools.iter().map(|t| t.name.clone()).collect();
+                // 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
+                let declared: Vec<String> = handle
+                    .step
+                    .read()
+                    .await
+                    .tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect();
                 if !declared.is_empty() && !declared.contains(&tc.tool_name) {
-                    self.settle(
-                        &handle,
-                        "failed",
-                        Some(ProtocolError::new(
-                            "TOOL_NOT_DECLARED",
-                            format!("工具未在本步声明: {}", tc.tool_name),
-                        )),
-                        None,
-                    )
-                    .await;
-                    self.kill_child(&handle).await;
-                    return;
+                    self.kill_child(handle).await;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "TOOL_NOT_DECLARED",
+                        format!("工具未在本步声明: {}", tc.tool_name),
+                    ));
                 }
                 // 工具入参不得携带执行标识或回调地址
                 const BANNED: [&str; 7] = [
@@ -475,35 +511,24 @@ impl Sidecar {
                 ];
                 if let Some(obj) = tc.args.as_object() {
                     if BANNED.iter().any(|k| obj.contains_key(*k)) {
-                        self.settle(
-                            &handle,
-                            "failed",
-                            Some(ProtocolError::new(
-                                "TOOL_ARGS_FORBIDDEN",
-                                "工具入参携带了执行标识或回调地址",
-                            )),
-                            None,
-                        )
-                        .await;
-                        self.kill_child(&handle).await;
-                        return;
+                        self.kill_child(handle).await;
+                        return StepOutcome::Fail(ProtocolError::new(
+                            "TOOL_ARGS_FORBIDDEN",
+                            "工具入参携带了执行标识或回调地址",
+                        ));
                     }
                 }
-                let mut e = handle.factory().event(EventKind::ToolCall);
+                let mut e = handle.factory().await.event(EventKind::ToolCall);
                 e.tool_name = Some(tc.tool_name.clone());
                 e.args = Some(tc.args.clone());
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                let reply = self.emit(&handle, &payload).await;
+                let reply = self.emit(handle, &payload).await;
                 let Some(reply) = reply else {
-                    self.kill_child(&handle).await;
-                    self.settle(
-                        &handle,
-                        "failed",
-                        Some(ProtocolError::new("PLATFORM_UNREACHABLE", "平台回调失败")),
-                        None,
-                    )
-                    .await;
-                    return;
+                    self.kill_child(handle).await;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "PLATFORM_UNREACHABLE",
+                        "平台回调失败",
+                    ));
                 };
                 // 工具结果走 tool_call 的 HTTP 响应体（**平台 → sidecar 方向**），
                 // sidecar **不**再把它作为事件反向发回平台——否则同一份回执会被记两次。
@@ -522,56 +547,41 @@ impl Sidecar {
         self.work_root.clear_record(&handle.work_dir);
 
         if handle.cancel.load(Ordering::SeqCst) {
-            self.settle(&handle, "cancelled", None, None).await;
-            return;
+            return StepOutcome::Cancelled;
         }
         match exit_code {
             Some(code) if !code.success() => {
                 let code_num = code.code().unwrap_or(-1);
-                self.settle(
-                    &handle,
-                    "failed",
-                    Some(ProtocolError::new(
-                        "AGENT_EXIT_NONZERO",
-                        format!("引擎退出码 {code_num}"),
-                    )),
-                    None,
-                )
-                .await;
+                StepOutcome::Fail(ProtocolError::new(
+                    "AGENT_EXIT_NONZERO",
+                    format!("引擎退出码 {code_num}"),
+                ))
             }
-            None => {
-                self.settle(
-                    &handle,
-                    "failed",
-                    Some(ProtocolError::new(
-                        "ENGINE_EXIT_UNKNOWN",
-                        "无法确认引擎退出状态",
-                    )),
-                    None,
-                )
-                .await;
-            }
+            None => StepOutcome::Fail(ProtocolError::new(
+                "ENGINE_EXIT_UNKNOWN",
+                "无法确认引擎退出状态",
+            )),
             Some(_) => {
                 if !parser.finished() {
-                    self.settle(
-                        &handle,
-                        "failed",
-                        Some(ProtocolError::new(
-                            "AGENT_OUTPUT_INVALID",
-                            "引擎未给出结束标志",
-                        )),
-                        None,
-                    )
-                    .await;
-                    return;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "AGENT_OUTPUT_INVALID",
+                        "引擎未给出结束标志",
+                    ));
                 }
-                self.complete_step(&handle, parser.output_text()).await;
+                self.complete_step(handle, parser.output_text()).await
             }
         }
     }
 
     /// 交付一步的结构化结果，交由平台裁决——系统流程与 agent 流程的唯一交接点。
-    async fn complete_step(self: &Shared, handle: &Arc<RunHandle>, output_text: Option<&str>) {
+    ///
+    /// 裁决为 `next` / `retry` 时，回执里必须带下一步的 `StepSpec`：
+    /// 带了就继续执行下一步（换新 `stepRunId`），没带就**显式失败**——不得谎报完成。
+    async fn complete_step(
+        self: &Shared,
+        handle: &Arc<RunHandle>,
+        output_text: Option<&str>,
+    ) -> StepOutcome {
         let mut status = CallbackEventStatus::MissingOutput;
         let mut output: Option<Value> = None;
         if let Some(text) = output_text {
@@ -580,7 +590,7 @@ impl Sidecar {
                 status = CallbackEventStatus::Submitted;
             }
         }
-        let mut e = handle.factory().event(EventKind::StepCompleted);
+        let mut e = handle.factory().await.event(EventKind::StepCompleted);
         e.status = Some(status);
         e.output = output.clone();
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
@@ -589,53 +599,64 @@ impl Sidecar {
         let action = reply
             .as_ref()
             .and_then(|r| r.json())
-            .and_then(|v| v.get("stepAction").cloned())
-            .and_then(|v| serde_json::from_value::<StepAction>(v).ok());
-        let act = action.map(|a| a.action).unwrap_or(StepActionAction::Finish);
-
-        match act {
-            StepActionAction::Fail => {
-                self.settle(
-                    handle,
-                    "failed",
-                    Some(ProtocolError::new("STEP_FAILED", "平台裁决该步骤失败")),
-                    None,
-                )
-                .await;
+            .and_then(|v| v.get("stepAction").cloned());
+        // 平台没给裁决 → 按 finish 收尾（既有语义）
+        let Some(action) = action else {
+            return StepOutcome::Finish;
+        };
+        // **不用生成物的 `StepAction` 反序列化**：它带着 `step` 字段，一旦 step 定义不合法，
+        // 整个反序列化就会失败 → 裁决被当成「没有裁决」→ 静默按 finish 收尾——那是在谎报完成。
+        // 这里只取 `action` 字段（字符串），下一步定义单独按 `StepSpec` 解析。
+        match action.get("action").and_then(Value::as_str) {
+            Some("next") => Self::advance(handle, &action, false).await,
+            Some("retry") => Self::advance(handle, &action, true).await,
+            Some("fail") => {
+                StepOutcome::Fail(ProtocolError::new("STEP_FAILED", "平台裁决该步骤失败"))
             }
-            StepActionAction::Retry => {
-                self.settle(
-                    handle,
-                    "failed",
-                    Some(ProtocolError::new(
-                        "STEP_RETRY_REQUESTED",
-                        "平台要求重试（参考实现未实现多步重试）",
-                    )),
-                    None,
-                )
-                .await;
-            }
-            StepActionAction::Suspend => {
-                // 平台已登记等待条件：清理并释放会话锁，run 保持可恢复
-                self.settle(handle, "suspended", None, None).await;
-            }
-            StepActionAction::Next => {
-                // 平台要继续下一步；参考实现只做单步——不得静默当成完成
-                self.settle(
-                    handle,
-                    "failed",
-                    Some(ProtocolError::new(
-                        "STEP_NEXT_UNSUPPORTED",
-                        "参考实现未实现多步推进",
-                    )),
-                    None,
-                )
-                .await;
-            }
-            _ => {
-                self.settle(handle, "completed", None, None).await;
-            }
+            Some("suspend") => StepOutcome::Suspend,
+            // 未知取值按 finish 处理：契约 §9 要求消费方容忍未知枚举值
+            _ => StepOutcome::Finish,
         }
+    }
+
+    /// 平台要求继续：校验下一步定义，然后换上新步骤继续执行。
+    ///
+    /// `next` = 业务的下一步；`retry` = 同一步重试。两者在 sidecar 侧是**同一条路径**：
+    /// 跑回执里给的那一步，只是 `stepRunId` 必须换新（契约：下一步、业务重试、
+    /// 中断恢复均分配新 id）——**是同一步还是下一步，由平台说了算**。
+    async fn advance(handle: &Arc<RunHandle>, action: &Value, retry: bool) -> StepOutcome {
+        let Some(raw_step) = action.get("step") else {
+            // 没带下一步定义 → 显式失败（不谎报完成）
+            return StepOutcome::Fail(ProtocolError::new(
+                if retry {
+                    "STEP_RETRY_MISSING_STEP"
+                } else {
+                    "STEP_NEXT_UNSUPPORTED"
+                },
+                if retry {
+                    "平台要求 retry 但回执未带步骤定义（step）"
+                } else {
+                    "平台要求 next 但回执未带下一步定义（step）"
+                },
+            ));
+        };
+        let step: StepSpec = match serde_json::from_value(raw_step.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                return StepOutcome::Fail(ProtocolError::new(
+                    "STEP_SPEC_INVALID",
+                    format!("平台回执里的步骤定义不合法: {e}"),
+                ))
+            }
+        };
+        let current_step_run_id = handle.step.read().await.step_run_id.clone();
+        if step.step_run_id == current_step_run_id {
+            return StepOutcome::Fail(ProtocolError::new(
+                "STEP_RUN_ID_REUSED",
+                "下一步的 stepRunId 必须换新（契约：下一步/业务重试/中断恢复均分配新 id）",
+            ));
+        }
+        StepOutcome::Advance(Box::new(step))
     }
 
     /// 终态上报（只发一次）。
@@ -650,7 +671,7 @@ impl Sidecar {
             return;
         }
         *handle.status.write().await = runtime_status.to_string();
-        let mut e = handle.factory().event(EventKind::Settled);
+        let mut e = handle.factory().await.event(EventKind::Settled);
         e.runtime_status = Some(match runtime_status {
             "completed" => CallbackEventRuntimeStatus::Completed,
             "cancelled" => CallbackEventRuntimeStatus::Cancelled,
@@ -715,7 +736,7 @@ async fn get_run(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -
     let view = RunView {
         run_id: handle.run_id.clone(),
         attempt_id: handle.attempt_id.clone(),
-        step_run_id: Some(handle.step.step_run_id.clone()),
+        step_run_id: Some(handle.step.read().await.step_run_id.clone()),
         session_id: Some(handle.session_id.clone()),
         status: match status.as_str() {
             "dispatching" => RunViewStatus::Dispatching,
