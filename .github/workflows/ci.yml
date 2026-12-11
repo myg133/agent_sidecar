@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust 构建与单测
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 格式化检查
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: 构建
+        run: cargo build --release
+      - name: 单测
+        run: cargo test
+
+  contract:
+    name: 契约校验与生成物一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装依赖
+        run: pip install jsonschema pyyaml pytest httpx
+      - name: 契约校验（schema 元校验 + $ref 解析 + 一致性）
+        run: python contracts/tools/validate.py
+      - name: 生成物一致性（契约改了必须重新生成）
+        run: python contracts/tools/gen-rust.py --check
+      - name: manifest 一致性
+        run: python contracts/tools/gen-manifest.py --check
+
+  conformance:
+    name: 一致性套件（Rust 实现）
+    runs-on: ubuntu-latest
+    needs: [rust, contract]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 安装依赖
+        run: pip install jsonschema pyyaml pytest httpx
+      - name: 构建 sidecar
+        run: cargo build --release
+      - name: 一致性套件
+        run: python conformance/run.py

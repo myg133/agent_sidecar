@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""L1 契约一致性测试骨架。
+
+**它同时扮演两个角色**，这是协议「工具在平台侧执行」的直接后果：
+
+1. **平台侧客户端**（`ContractClient`）—— 调用被测 sidecar 的控制面：受理、取消、能力发现。
+2. **平台侧服务端**（`PlatformStub`）—— 接收被测 sidecar 的回调：``tool_call`` / ``step_completed`` /
+   ``heartbeat`` / ``settled``，并按契约回执。
+
+因此套件是**黑盒**的：只通过 HTTP 与被测 sidecar 交互，不碰它的内部 API。
+任何语言的 sidecar 实现（Rust / Go / Python）都能跑同一套用例——
+这正是「可平替」的验收标准（架构方案 §8.3）。
+
+用法::
+
+    from harness import PlatformStub, ContractClient, wait_for, assert_event
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+import httpx
+from jsonschema import Draft202012Validator, FormatChecker
+from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC_DIR = os.path.join(os.path.dirname(HERE), "contracts", "spec")
+
+
+# ── 契约加载与校验 ───────────────────────────────────────────────────────
+
+
+def load_spec() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for name in os.listdir(SPEC_DIR):
+        if name.endswith(".schema.json"):
+            with open(os.path.join(SPEC_DIR, name), encoding="utf-8") as fh:
+                out[name] = json.load(fh)
+    return out
+
+
+class ContractValidator:
+    """按契约 schema 校验消息。
+
+    **跨文件 $ref 用 referencing 的 registry 按 `$id` 解析**，不做手工内联——
+    手工内联需要用全局 `seen` 集合做循环保护，那会把同一个 `$ref` 的第二、三次出现
+    塌成空 schema（= 接受一切），悄悄削弱校验强度。registry 走的是标准解析路径，
+    每一次引用都真正落到目标 schema 上。
+    """
+
+    def __init__(self) -> None:
+        self.docs = load_spec()
+        registry = Registry()
+        for name, doc in self.docs.items():
+            resource = Resource.from_contents(doc, default_specification=DRAFT202012)
+            # 按 $id 注册；契约里各文件的 $id 让相对引用能解析到彼此
+            uri = doc.get("$id")
+            if uri:
+                registry = registry.with_resource(uri=uri, resource=resource)
+            # 同时按裸文件名注册，兼容不带 $id 的外部引用
+            registry = registry.with_resource(uri=name, resource=resource)
+        self._registry = registry
+        # format 是「注解」还是「断言」取决于工具链与额外依赖（如 rfc3339-validator）。
+        # 这里挂上 FormatChecker 能查的额外查，查不了的由契约里的 pattern 兜底。
+        self._format_checker = FormatChecker()
+        self._validators: dict[str, Any] = {
+            name: Draft202012Validator(doc, registry=registry, format_checker=self._format_checker)
+            for name, doc in self.docs.items()
+        }
+
+    def validate(self, message: Any, schema_name: str = "events.schema.json") -> None:
+        """校验一条消息。
+
+        `schema_name` 可以是 ``"events.schema.json"``（整个文档）或
+        ``"events.schema.json#/$defs/HeartbeatReceipt"``（指定子 schema）。
+
+        子 schema **不能**直接抽出来单独校验——它内部的 ``$ref: "#/$defs/X"``
+        会失去基准 URI（``/$defs/X does not exist within <子 schema>``）。
+        正确做法是构造一条指向原文档的引用 ``{"$ref": "<$id>#/<pointer>"}``，
+        让解析器在原文档的资源上下文里定位。
+        """
+        file_name, _, pointer = schema_name.partition("#")
+        if pointer:
+            uri = self.docs[file_name].get("$id") or file_name
+            target: Any = {"$ref": f"{uri}#{pointer}"}
+        else:
+            target = self.docs[file_name]
+        validator = Draft202012Validator(
+            target, registry=self._registry, format_checker=self._format_checker
+        )
+        errors = sorted(validator.iter_errors(message), key=lambda e: list(e.path))
+        if errors:
+            detail = "\n".join(
+                f"    · {'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}" for e in errors[:8]
+            )
+            raise AssertionError(
+                f"消息不符合 {schema_name}:\n{detail}\n  消息：{json.dumps(message, ensure_ascii=False)[:600]}"
+            )
+
+
+_VALIDATOR: ContractValidator | None = None
+
+
+def validator() -> ContractValidator:
+    global _VALIDATOR
+    if _VALIDATOR is None:
+        _VALIDATOR = ContractValidator()
+    return _VALIDATOR
+
+
+def assert_event(message: Any, schema_name: str = "events.schema.json") -> None:
+    """断言一条 sidecar → 平台 的消息符合契约。"""
+    validator().validate(message, schema_name)
+
+
+# ── 平台侧服务端（接收 sidecar 回调） ─────────────────────────────────────
+
+
+class _CallbackHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):  # 静音
+        pass
+
+    def _read_json(self) -> Any:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {"__unparseable__": raw.decode("utf-8", "replace")}
+
+    def _send(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        stub: PlatformStub = self.server.stub  # type: ignore[attr-defined]
+        if self.path.startswith("/internal/callbacks"):
+            msg = self._read_json()
+            receipt = stub.handle_callback(msg)
+            if receipt is None:
+                self._send(500, {"error": {"code": "INJECTED_FAILURE", "message": "注入的失败"}})
+            else:
+                self._send(200, receipt)
+        elif self.path.startswith("/internal/fail"):
+            self._send(400, {"error": {"code": "BAD_REQUEST", "message": "forced failure"}})
+        else:
+            self._send(404, {"error": {"code": "NOT_FOUND", "message": self.path}})
+
+    def do_GET(self) -> None:  # noqa: N802
+        stub: PlatformStub = self.server.stub  # type: ignore[attr-defined]
+        if self.path.startswith("/internal/messages"):
+            self._send(200, {"items": stub.messages})
+        elif self.path.startswith("/healthz"):
+            self._send(200, {"ok": True})
+        else:
+            self._send(404, {"error": {"code": "NOT_FOUND", "message": self.path}})
+
+
+class PlatformStub:
+    """扮演平台：接收 sidecar 回调并按契约回执。"""
+
+    def __init__(
+        self,
+        tool_result: Any = None,
+        step_action: str = "finish",
+        heartbeat_command: str = "continue",
+        lease_seconds: int = 20,
+        fail_first_n: int = 0,
+        fail_kind: str | None = None,
+    ) -> None:
+        self.messages: list[dict] = []
+        self.receipts: dict[str, dict] = {}
+        self.issued: list[dict] = []  # 平台已发出的回执（tool_result / StepAction / 心跳）
+        self.tool_result = tool_result if tool_result is not None else {"ok": True}
+        self.step_action = step_action
+        self.heartbeat_command = heartbeat_command
+        self.lease_seconds = lease_seconds
+        self.fail_first_n = fail_first_n  # 前 N 次回调返回 500，用于验「重送同 callbackId」
+        self.fail_kind = fail_kind        # 限定只对某一类消息注入失败（None = 全部）
+        self._lock = threading.Lock()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
+        self._server.stub = self  # type: ignore[attr-defined]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    # ── 生命周期 ──
+    def start(self) -> "PlatformStub":
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    @property
+    def url(self) -> str:
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    @property
+    def callback_url(self) -> str:
+        return self.url + "/internal/callbacks"
+
+    # ── 回调处理 ──
+    def handle_callback(self, msg: dict) -> dict:
+        kind = msg.get("kind")
+        callback_id = msg.get("callbackId") or f"cb_{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self.messages.append(msg)  # 记录每一次尝试（含失败重送）
+            if self.fail_first_n > 0 and (self.fail_kind is None or kind == self.fail_kind):
+                self.fail_first_n -= 1
+                return None  # 注入失败：不给回执，逼对端重送
+            # 幂等：同一 callbackId 重放原回执
+            if callback_id in self.receipts:
+                return self.receipts[callback_id]
+            receipt = self._make_receipt(kind, callback_id, msg)
+            self.receipts[callback_id] = receipt
+            self.issued.append(receipt)
+            return receipt
+
+    def _make_receipt(self, kind: str, callback_id: str, msg: dict) -> dict:
+        base = {"protocolVersion": 1, "callbackId": callback_id}
+        if kind == "tool_call":
+            return {**base, "result": self.tool_result}
+        if kind == "step_completed":
+            return {**base, "stepAction": {"action": self.step_action, "result": {}}}
+        if kind == "heartbeat":
+            until = time.time() + self.lease_seconds
+            return {**base, "command": self.heartbeat_command, "leaseUntil": _iso(until)}
+        return {**base, "ack": True}
+
+    # ── 查询 ──
+    def of_kind(self, kind: str, run_id: str | None = None) -> list[dict]:
+        with self._lock:
+            return [
+                m
+                for m in self.messages
+                if m.get("kind") == kind and (run_id is None or m.get("runId") == run_id)
+            ]
+
+    def wait_for(self, predicate: Callable[[list[dict]], bool], timeout: float = 15.0, interval: float = 0.02) -> list[dict]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                snapshot = list(self.messages)
+            if predicate(snapshot):
+                return snapshot
+            time.sleep(interval)
+        with self._lock:
+            snapshot = list(self.messages)
+        raise AssertionError(f"等待超时（{timeout}s）。已收到 {len(snapshot)} 条消息："
+                             f"{[m.get('kind') for m in snapshot]}")
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+# ── 平台侧客户端（调用 sidecar 控制面） ───────────────────────────────────
+
+
+class ContractClient:
+    """平台侧调用 sidecar 的 HTTP 客户端。"""
+
+    def __init__(self, base_url: str, timeout: float = 15.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client = httpx.Client(base_url=self.base_url, timeout=timeout)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> "ContractClient":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def dispatch_run(self, body: dict) -> httpx.Response:
+        return self._client.post("/v1/runs", json=body)
+
+    def callbacks(self, run_id: str, body: dict) -> httpx.Response:
+        return self._client.post(f"/v1/runs/{run_id}/callbacks", json=body)
+
+    def cancel(self, run_id: str) -> httpx.Response:
+        return self._client.post(f"/v1/runs/{run_id}/cancel")
+
+    def capabilities(self) -> httpx.Response:
+        return self._client.get("/v1/capabilities")
+
+    def get_run(self, run_id: str) -> httpx.Response:
+        return self._client.get(f"/v1/runs/{run_id}")
+
+    # ── 高层封装 ──
+    def dispatch(
+        self,
+        run_id: str,
+        attempt_id: str,
+        session_id: str,
+        engine: str = "fake",
+        protocol_version: int = 1,
+        step: dict | None = None,
+        runtime: dict | None = None,
+        trace_id: str | None = None,
+    ) -> httpx.Response:
+        body = {
+            "protocolVersion": protocol_version,
+            "runId": run_id,
+            "attemptId": attempt_id,
+            "sessionId": session_id,
+            "traceId": trace_id or run_id,
+            "runtime": runtime
+            or {
+                "engine": engine,
+                "budgetSeconds": 30,
+                "heartbeatIntervalSeconds": 5,
+                "deadlineAt": _iso(time.time() + 30),
+            },
+            "step": step
+            or {
+                "stageId": "demo",
+                "stepId": "hello",
+                "stepRunId": f"sr_{run_id}",
+                "instruction": "打个招呼",
+                "tools": [],
+                "outputSchema": {"type": "object", "properties": {"summary": {"type": "string"}}},
+            },
+        }
+        return self.dispatch_run(body)
+
+
+# ── 等待与断言小工具 ─────────────────────────────────────────────────────
+
+
+def wait_for(predicate: Callable[[], bool], timeout: float = 15.0, interval: float = 0.02, what: str = "条件") -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise AssertionError(f"等待超时（{timeout}s）：{what}")
+

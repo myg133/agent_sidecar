@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.agent-sidecar/v1/events.schema.json",
+  "title": "L1 Stream Events v1",
+  "x-rust-name": "CallbackEvent",
+  "description": "sidecar → 平台的流式事件（SSE data 帧）。按 kind 判别。文本增量的粒度由 engine parser 决定，客户端不得假设逐字（pi 逐字 / codex 整段）。",
+  "type": "object",
+  "required": ["protocolVersion", "kind"],
+  "properties": {
+    "protocolVersion": { "type": "integer", "const": 1 },
+    "kind": { "enum": ["turn", "step_completed", "tool_call", "tool_result", "heartbeat", "settled"] }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/TurnEvent" },
+    { "$ref": "#/$defs/StepCompletedEvent" },
+    { "$ref": "#/$defs/ToolCallEvent" },
+    { "$ref": "#/$defs/ToolResultEvent" },
+    { "$ref": "#/$defs/HeartbeatEvent" },
+    { "$ref": "#/$defs/SettledEvent" }
+  ],
+  "$defs": {
+    "TurnEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId"],
+      "additionalProperties": false,
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "turn" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": {
+          "$ref": "envelope.schema.json#/$defs/Id",
+          "description": "逻辑回调幂等键。重送沿用原 id 与原请求体。"
+        },
+        "text": {
+          "type": "string",
+          "description": "文本增量或整段。粒度由 parser 决定，客户端不得假设逐字。"
+        },
+        "stopReason": {
+          "enum": ["end_turn", "max_tokens", "cancelled", "error", "tool_use"],
+          "description": "本轮结束原因；出现即表示不再有增量。"
+        },
+        "engine": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "引擎标识，首次出现时告知平台。"
+        },
+        "agentSessionId": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "引擎侧会话 id。平台据此持久化 binding（会话映射存平台侧，§3.17）。"
+        },
+        "display": {
+          "enum": ["none", "provisional"],
+          "default": "none",
+          "description": "provisional 表示该正文只是临时文本；完整结果仍以平台接收到的步骤输出为准（§3.14）。"
+        }
+      }
+    },
+    "StepCompletedEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId", "stepRunId", "status"],
+      "additionalProperties": false,
+      "description": "一步执行完毕。平台回 StepAction（next/retry/finish/fail/suspend）——这是系统流程与 agent 流程的唯一交接点（§3.14）。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "step_completed" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": {
+          "$ref": "envelope.schema.json#/$defs/Id",
+          "description": "本次逻辑回调的幂等键；回执丢失时重送原 id，平台重放已提交的决定。"
+        },
+        "status": {
+          "enum": ["submitted", "missing_output"],
+          "description": "missing_output=引擎结束但未交付合法输出，由平台决定重试或失败。"
+        },
+        "output": {
+          "type": "object",
+          "description": "符合本步 outputSchema 的结构化产出。"
+        },
+        "error": { "$ref": "envelope.schema.json#/$defs/Error" },
+        "usage": { "$ref": "envelope.schema.json#/$defs/Usage" }
+      }
+    },
+    "ToolCallEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId", "toolName", "args"],
+      "additionalProperties": false,
+      "description": "sidecar 请求平台执行一个业务工具。工具在平台侧执行（§3.4）。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "tool_call" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": {
+          "$ref": "envelope.schema.json#/$defs/Id",
+          "description": "本次逻辑回调的幂等键。重送沿用原 id 与原请求体。"
+        },
+        "toolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "必须是当前 step 声明过的工具名。工具执行引用仅在平台注册表内解析。"
+        },
+        "args": {
+          "type": "object",
+          "description": "工具入参。不得携带或覆盖执行标识、不得指定回调地址（§3.13）。"
+        }
+      }
+    },
+    "ToolResultEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId"],
+      "additionalProperties": false,
+      "description": "平台对 tool_call 的回执（**平台 → sidecar 方向**，走 tool_call 的 HTTP 响应体）。result 与 error 二选一；可修正错误用 HTTP 200 + error.retryable=true，agent 修正后发起新逻辑调用（换新 callbackId）。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "tool_result" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "toolName": { "type": "string", "maxLength": 80 },
+        "result": { "type": "object" },
+        "error": { "$ref": "envelope.schema.json#/$defs/Error" }
+      }
+    },
+    "HeartbeatEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId"],
+      "additionalProperties": false,
+      "description": "sidecar 保活。租期由平台持有，sidecar 只能申请续租、不能自行延长（§3.16 ①）。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "heartbeat" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": {
+          "$ref": "envelope.schema.json#/$defs/Id",
+          "description": "逻辑回调幂等键；重复心跳不重复续租（平台按已保存状态幂等确认）。"
+        }
+      }
+    },
+    "SettledEvent": {
+      "type": "object",
+      "required": ["protocolVersion", "kind", "runId", "attemptId", "runtimeStatus"],
+      "additionalProperties": false,
+      "description": "执行单元收尾。sidecar 在清理进程与会话锁之后才发；平台幂等确认（ack）。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "kind": { "const": "settled" },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "callbackId": {
+          "$ref": "envelope.schema.json#/$defs/Id",
+          "description": "逻辑回调幂等键。清理后允许短暂继续重送，平台按已保存状态幂等确认。"
+        },
+        "runtimeStatus": {
+          "enum": ["completed", "failed", "cancelled", "suspended"],
+          "description": "suspended 表示平台已登记等待条件，sidecar 已清理并释放会话锁，run 保持可恢复。"
+        },
+        "usage": { "$ref": "envelope.schema.json#/$defs/Usage" },
+        "error": { "$ref": "envelope.schema.json#/$defs/Error" },
+        "result": { "type": "object" }
+      }
+    },
+    "HeartbeatReceipt": {
+      "type": "object",
+      "required": ["protocolVersion", "command"],
+      "additionalProperties": false,
+      "description": "平台对心跳的回执。租约用平台数据库时间计算；重复心跳不重复续租。",
+      "properties": {
+        "protocolVersion": { "type": "integer", "const": 1 },
+        "command": {
+          "enum": ["continue", "stop"],
+          "description": "stop 表示立即中止本地执行并回报 settled{cancelled}。"
+        },
+        "leaseUntil": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+          "description": "本次续租的到期时间（UTC，RFC3339 秒精度）。租约必须落在未来；同时给出 pattern 是因为 format 在多数工具链里只是注解、不会被强制。"
+        }
+      }
+    }
+  }
+}
+

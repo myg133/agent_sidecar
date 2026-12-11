@@ -1,0 +1,9 @@
+# Rust 构建产物
+/target/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 注意：契约正文（contracts/spec/**）与 manifest.json 都要入库——
+# manifest 逐文件记录 sha256，下游靠它 pin 本契约；缺了正文校验就无从谈起。

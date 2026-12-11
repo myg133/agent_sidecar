@@ -1,0 +1,16 @@
+[package]
+name = "agent-sidecar-server"
+description = "sidecar 控制面：HTTP 端点 + 引擎驱动"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-sidecar-contracts = { path = "../contracts" }
+agent-sidecar-core = { path = "../core" }
+agent-sidecar-engine = { path = "../engine" }
+agent-sidecar-lifecycle = { path = "../lifecycle" }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

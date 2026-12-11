@@ -1,0 +1,130 @@
+# agent-sidecar
+
+**L1 运行时协议 + Rust 参考实现** —— 让 agent / Bot 以「无状态 sidecar」的方式嵌入既有系统。
+
+- 状态在**平台侧**（run / attempt / step / 租约 / 幂等 / 会话映射）
+- sidecar **无状态**，只负责进程管理、流式转发、工具调用回路
+- **契约先行**：`contracts/spec/**` 是唯一真值，Rust 类型由它生成
+- **多实现可平替**：同一套一致性用例对任何实现都必须为绿
+
+```
+agent-sidecar/
+├── contracts/            # ★ 契约（真值）
+│   ├── spec/             #   JSON Schema + OpenAPI 3.1 + 人读版事件表
+│   ├── tools/            #   validate.py（校验）· gen-rust.py（生成）· gen-manifest.py（pin）
+│   └── manifest.json     #   逐文件 sha256 —— 下游 pin 本契约的凭据
+├── crates/               # Rust 实现
+│   ├── contracts/        #   生成物 generated.rs + 手写桥 lib.rs
+│   ├── core/             #   纯逻辑：时间/标识/引擎抽象/平台 HTTP 客户端
+│   ├── engine/           #   pi · codex 两种 JSONL parser
+│   ├── lifecycle/        #   工作目录隔离 / KillAll / 孤儿回收
+│   ├── server/           #   axum 控制面 + 引擎驱动
+│   └── agent-sidecar/    #   二进制
+└── conformance/          # 一致性套件（黑盒，跨语言）
+```
+
+---
+
+## 快速开始
+
+```bash
+# 构建
+cargo build --release
+
+# 单测
+cargo test
+
+# 契约校验 + 生成物一致性（CI 门禁）
+python contracts/tools/validate.py
+python contracts/tools/gen-rust.py --check
+
+# 一致性套件（默认测本仓的 Rust 实现）
+python conformance/run.py
+python conformance/run.py -k lifecycle        # 只跑某一组
+FDE_SIDECAR=python python conformance/run.py # 改测 Python 参考实现
+```
+
+启动：
+
+```bash
+target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-root <dir>]
+# 打印：sidecar listening on http://127.0.0.1:9100
+```
+
+引擎配置（平台下发或版本化共享配置）：
+
+```json
+{
+  "platform": { "callback_url": "http://127.0.0.1:8000/internal/callbacks" },
+  "engines": {
+    "fake": { "command": ["python", "fake_agent.py", "--mode", "normal"], "parser": "pi" }
+  }
+}
+```
+
+---
+
+## 协议（L1）
+
+| 面 | 方向 | 载体 |
+|---|---|---|
+| 受理 | 平台 → sidecar | `POST /v1/runs` → 202 |
+| 回调 | sidecar ⇄ platform | `POST /v1/runs/{runId}/callbacks` |
+| 心跳 | sidecar → platform | `POST /v1/runs/{runId}/heartbeat` |
+| 取消 | platform → sidecar | `POST /v1/runs/{runId}/cancel` |
+| 能力自描述 | platform → sidecar | `GET /v1/capabilities` |
+| 运维面 | — | `/v1/admin/*`（不对外承诺版本） |
+
+信封字段：`protocolVersion` · `kind` · `runId` · `attemptId` · `stepRunId` · `sessionId` · `traceId` · `callbackId` · `runtime` · `payload`
+
+三条核心不变量：
+
+1. **受理幂等**：`attemptId` 是受理幂等键——同键同体返回原回执，同键异体 409。
+2. **回调幂等**：`callbackId` 是逻辑回调幂等键——重送沿用原 id 与原请求体。
+3. **工具在平台侧执行**：sidecar 只把「我要调 tool X、参数 Y」转成一次合规调用；agent **不持内部令牌、不直连业务 API**。
+
+---
+
+## 契约 → 代码生成
+
+`contracts/spec/**` 是唯一真值，Rust 类型由 `contracts/tools/gen-rust.py` 生成到
+`crates/contracts/src/generated.rs`（带 `DO NOT EDIT` 头）。CI 用 `--check` 检测漂移。
+
+生成器覆盖：跨文件 `$ref` · OpenAPI 内部引用 · object/array/enum/const · 递归引用自动装箱 · Rust 关键字转义（`r#type`）· `x-rust-type`（不透明 JSON 文档）。
+
+**根级 `oneOf` 不生成 Rust `enum`**——事件是判别联合但**线格式是扁平对象**，生成为 `untagged` 枚举会在反序列化时静默选错分支；因此生成**扁平结构**（属性取各分支并集、必填取各分支交集），分支由 `kind` 判别。
+
+---
+
+## 一致性套件
+
+**黑盒**：只通过 HTTP 与被测实现交互，不碰内部结构。任何语言实现了 L1 就能跑同一套用例。
+
+- `fake_agent.py` —— 假 agent，5 种模式（normal / slow / hang / crash / badjson）× 2 种真实 JSONL 形态（pi / codex）
+- `harness.py` —— 平台侧桩（兼客户端 + 回调服务端）+ 契约校验器
+- `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
+- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py`
+
+**当前状态：Rust 42/42、Python 参考实现 42/42。**
+
+---
+
+## 已知边界
+
+| 项 | 状态 |
+|---|---|
+| 平台回调走 HTTPS | 手写 HTTP/1.1 客户端只做 `http://`；换 TLS 实现即可，**接口不变** |
+| 多步推进（`StepAction.next`） | 未实现——只做单步；`next` 显式失败而不是谎报完成 |
+| 断点续跑 | 未实现——无状态模型要求平台重派新 attempt |
+| 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
+| agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
+| 并发配额 | `/v1/admin/limits` 已暴露，但**尚未真正参与调度**（只报不拦） |
+
+---
+
+## 设计取舍
+
+- **依赖刻意精简**（只有 tokio / axum / serde / serde_json / thiserror）：最小 HTTP 客户端、RFC3339 时间、xorshift ID 全部手写——**依赖越少，别的项目拿去用时冲突面越小**。
+- **core 零 IO**：协议语义可被穷举单测，且未来任何语言都能照着重写一份。
+- **无状态不等于无责任**：退出时必须杀光所有 run；崩溃后靠 `run.json` 扫盘回收孤儿。
+- **两个实现互为平替证明**：只有当两套独立实现通过同一套用例，契约才是可实现的，而不是某一版实现的内部约定。

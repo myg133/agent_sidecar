@@ -1,0 +1,73 @@
+# Rust 参考实现（agent-sidecar）
+
+**S2 的目标**：用 Rust 实现一个符合 L1 契约的 sidecar，并让**同一套 42 个一致性用例**对它同样为绿——这才是「可平替」成立的证明。
+
+当前状态：**42/42 全绿**（`387.96s`），25 个 Rust 单测全绿。
+
+---
+
+## 结构
+
+```
+crates/
+├── contracts/     L1 协议的类型（对应 contracts/spec/**）
+├── core/          纯逻辑：时间、标识、引擎抽象、平台回调客户端（零业务 IO）
+├── engine/        pi / codex 两种 JSONL parser
+├── lifecycle/     工作目录隔离、KillAll、孤儿回收（含跨平台存活探测）
+├── server/        axum 控制面 + 引擎驱动
+└── agent-sidecar/ 二进制入口
+```
+
+## 构建与运行
+
+```bash
+cargo build --release
+cargo test
+
+target/release/agent-sidecar \
+  --config <engine-config.json> [--port 0] [--work-root <dir>]
+```
+
+启动后打印 `sidecar listening on http://host:port`（与一致性套件的启动器约定一致）。
+
+## 关键设计
+
+| 点 | 做法 |
+|---|---|
+| **无状态** | 业务状态（run/attempt/step/租约/幂等/会话映射）在平台侧；sidecar 只持有执行中的进程与易失租约 |
+| **退出杀光所有 run** | `kill_all()` 在 HTTP 关闭前执行；否则被拉起的 agent 进程会变孤儿继续烧 token |
+| **崩溃后回收孤儿** | run 目录写 `run.json`（pid/run_id/session_id/engine）；下次启动扫描回收。**宁可多杀一个已退出的 PID，不可漏掉真孤儿** |
+| **跨平台存活探测** | Windows 必须走 Win32 `OpenProcess`+`GetExitCodeProcess`（`kill(pid,0)` 在 Windows 会**真的杀掉进程**）；Unix 用 `kill(pid,0)` |
+| **超时独立于输出** | 读行用 `tokio::time::timeout(剩余预算)` 包裹——引擎不吐字时超时照样生效（`hang` 模式必须能被杀） |
+| **UTC 解析** | `deadlineAt` 是 UTC；必须用 `calendar.timegm` 语义，**不能**用本地时间解释（东八区会早 8 小时 → 立刻超时） |
+| **回调重送** | 5xx/网络错误时用**同一请求体**（同一 `callbackId`）有界重试 |
+| **工具边界** | 只能调用本步 `step.tools` 声明过的工具；入参不得携带执行标识或回调地址 |
+| **平台裁决不谎报** | `suspend` → `settled{suspended}`；`next` → 显式 `STEP_NEXT_UNSUPPORTED`，**不得静默当成完成** |
+| **平台回调客户端** | 手写最小 HTTP/1.1 客户端（仅 `http://`）；接 HTTPS 需换成带 TLS 的实现，**接口不变** |
+
+## 依赖
+
+刻意保持精简：`tokio`（运行时/进程/网络）、`axum`（HTTP 服务）、`serde`/`serde_json`（JSON）、`thiserror`、`tracing`。
+
+**没有引入**：HTTP 客户端库（手写最小实现）、时间库（手写 RFC3339）、UUID 库（手写 xorshift 混合）、Protobuf（协议面走 JSON）。
+
+> 依赖越少，**别的项目拿去用**时的冲突面越小——这是「可复用模块」的实际约束。
+
+## 已知边界（诚实说明）
+
+| 项 | 状态 |
+|---|---|
+| 平台回调走 HTTPS | **不支持**——手写客户端只做 `http://`；换 TLS 实现即可，接口不变 |
+| 多步推进（`StepAction.next`） | **S3 范围**——参考实现只做单步；`next` 会显式失败而不是谎报完成 |
+| 断点续跑 | **S3 范围**——无状态模型要求平台重派新 attempt |
+| 跨副本会话锁 | **S3 范围**——需要共享 POSIX 存储与分布式锁 |
+| 契约类型 codegen | **S3 范围**——`crates/contracts` 目前是手写类型（已覆盖 schema 全部字段）；一致性套件逐条校验消息，保证它与 schema 不漂移 |
+| 并发配额 | 已在 `/v1/admin/limits` 暴露，但**尚未真正参与调度**（只报不拦） |
+
+## 被一致性套件抓到的 Rust 侧缺陷（留档）
+
+| 缺陷 | 表现 | 修正 |
+|---|---|---|
+| axum 路由参数语法 | 用了 axum 0.8+ 的 `{run_id}`，而本项目是 axum 0.7（`:run_id`）→ **所有带 run_id 的端点一律 404** | 5 处路由改回 `:run_id` |
+| `Content-Length` 按字符截断 | 用 `chars().take(n)` 截 HTTP body，中文 body 会算错 | 改按字节截断 |
+| `deadlineAt` 用本地时间解释 | UTC 字符串被当本地时间 → 东八区下早 8 小时 → 立刻超时 | 用 UTC 语义（`timegm`） |

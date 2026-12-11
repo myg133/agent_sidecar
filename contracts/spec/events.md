@@ -1,0 +1,134 @@
+# L1 运行时协议 · 事件表与错误码（人读版）
+
+> **本文件只做注释，不是真值。** 机器可执行的真值在同目录的
+> `envelope.schema.json` / `events.schema.json` / `tool.schema.json` /
+> `step.schema.json` / `audit.schema.json` / `openapi.yaml`。
+> 两者冲突时**以 schema 为准**，并修本文件。
+
+---
+
+## 1. 标识与幂等键
+
+| 字段 | 粒度 | 谁生成 | 何时换新 | 幂等作用 |
+|---|---|---|---|---|
+| `runId` | 一次业务任务 | 平台 | 业务另起任务时 | 业务主键 |
+| `attemptId` | 一次完整执行 | 平台 | 进程中断后续跑 | **受理幂等键** |
+| `stepRunId` | 一次步骤执行 | 平台 | 下一步 / 业务重试 / 中断恢复 | 步骤幂等键 |
+| `sessionId` | 一次对话会话 | 平台 | 业务另起对话时 | 上下文单位，跨 run 复用 |
+| `callbackId` | 一次逻辑回调 | sidecar | 每次新逻辑调用 | **回调幂等键** |
+| `traceId` | 一次链路 | sidecar | 每次新链路 | 追踪 |
+
+**FDE 语义**：`sessionId` = **一次对话 = 一个 session，归属客户 + 商机**。多次对话 = 多个 session，互不共享上下文。
+
+---
+
+## 2. 消息类别（envelope.kind）
+
+| kind | 方向 | 载体 | 幂等键 | 回执 |
+|---|---|---|---|---|
+| `run` | 平台 → sidecar | `POST /v1/runs` | `attemptId` | `AcceptReceipt` |
+| `turn` | sidecar → 平台 | 回调 / SSE | `callbackId` | —（流式） |
+| `step_completed` | sidecar → 平台 | 回调 / SSE | `callbackId` | `StepAction` |
+| `tool_call` | sidecar → 平台 | 回调 / SSE | `callbackId` | `tool_result` |
+| `tool_result` | 平台 → sidecar | 回执 | — | — |
+| `heartbeat` | sidecar → 平台 | `POST /v1/runs/{runId}/heartbeat` | — | `HeartbeatReceipt` |
+| `settled` | sidecar → 平台 | 回调 / SSE | — | `ack` |
+| `audit` | sidecar → 平台 | 回调 | — | `ack` |
+
+---
+
+## 3. 流式事件（`events.schema.json`）
+
+| 事件 | 关键字段 | 语义 |
+|---|---|---|
+| `turn` | `text`、`stopReason`、`engine`、`agentSessionId`、`display` | 文本增量。**粒度由引擎 parser 决定，客户端不得假设逐字**（pi 逐字 / codex 整段）。`agentSessionId` 出现即要求平台持久化会话映射。 |
+| `step_completed` | `status`（`submitted` / `missing_output`）、`output`、`usage` | 一步结束。`missing_output` = 引擎结束了但没交付合法输出，由平台裁决。 |
+| `tool_call` | `toolName`、`args`、`callbackId` | 请求平台执行工具。**工具在平台侧执行**；`args` 不得携带或覆盖执行标识、不得指定回调地址。 |
+| `tool_result` | `result` 或 `error{retryable}` | 平台回执。可修正错误用 **HTTP 200** 携带 `error`，引擎修正后发起**新逻辑调用**（换新 `callbackId`），不是整轮重跑。 |
+| `heartbeat` | `runId`、`attemptId` | 保活。租期由平台持有，sidecar 只能申请续租。 |
+| `settled` | `runtimeStatus`（`completed`/`failed`/`cancelled`/`suspended`）、`usage` | 执行单元收尾。**引擎进程与会话锁清理完成后才发**。 |
+
+### `display` 的两个值
+
+| 值 | 行为 |
+|---|---|
+| `none`（默认） | 平台只转发工具事件与结构化结果 |
+| `provisional` | 允许把本步引擎可见正文作为**临时文本**转发给用户看；**完整结果仍以平台接收到的步骤输出为准** |
+
+---
+
+## 4. 状态机
+
+```
+run:     pending → dispatching → running → settling → settled
+attempt: pending → running → settled | failed | cancelled | suspended
+step:    pending → running → submitted | missing_output | failed
+tool:    requested → dispatched → succeeded | failed | corrected(retryable)
+```
+
+`suspended` 表示平台已登记等待条件：sidecar 已清理并释放会话锁，run 保持可恢复。
+
+---
+
+## 5. 错误码
+
+| 码 | HTTP | 语义 | 调用方动作 |
+|---|---|---|---|
+| `UNAUTHORIZED` | 401 | 服务身份校验失败 | 停止执行 |
+| `FORBIDDEN` | 403 | 授权失败（含尝试执行被禁动作） | 停止执行 |
+| `IDEMPOTENCY_CONFLICT` | 409 | 同一幂等键收到不同请求体 | 停止，按新键重派 |
+| `STALE_ATTEMPT` | 409 | 执行已失效 | 收尾并回报 `settled` |
+| `STALE_SESSION` | 409 | 会话锁被他人持有 | 收尾 |
+| `UNSUPPORTED_VERSION` | 422 | 协议版本不支持 | 换兼容实例重试 |
+| `INVALID_PAYLOAD` | 422 | 信封或消息结构无效 | 停止，按协议错误处理 |
+| `AI_OUTPUT_INVALID` | 422 | 引擎未产出合法结构 | 平台裁决重试或失败 |
+| `TOOL_RETRYABLE` | 200 | 工具可修正错误 | 修正后新逻辑调用 |
+| 限流 / 上游 | 429 / 5xx | 暂时不可用 | **在截止时间内有界退避**，沿用同一 `callbackId` 与请求体；已发出但结果未知的写调用优先**重放取回回执** |
+
+---
+
+## 6. 恢复与重放
+
+| 层级 | 场景 | 语义 |
+|---|---|---|
+| attempt 级 | 进程中断 | 平台持久化 attempt/租约/首步/派发意图；按平台记录恢复。下一步已提交 → 从该步开始；当前步只提交过若干批次 → 从该步**最新已接收 revision** 开始。创建**新 `attemptId`、新 `stepRunId`、新模型令牌**，已确认的步骤无需重跑。 |
+| callback 级 | 响应丢失 | 同一步完成回执丢失 → **重送原 `callbackId`**，平台重放已提交的决定。 |
+| session 级 | 会话不可用 | `sessionId` 跨步共用 → 恢复时必须能访问原会话目录。分配新副本需共享会话存储 + 跨副本互斥，或先证明原执行已退出再转移归属。历史缺失时上报 `SESSION_HISTORY_UNAVAILABLE`，由平台据已保存的步骤输入与 revision 决定是否允许用全新上下文恢复。 |
+
+---
+
+## 7. 引擎与解析
+
+| parser | 适用 | 增量粒度 | 会话 id 位置 |
+|---|---|---|---|
+| `pi` | `pi --print --mode json` | **token 级** | 首条 `session.id` |
+| `codex` | `codex exec --json` | **整段** | 首条 `thread.started.thread_id` |
+| `raw_text` | 纯文本输出 | 每行一段 | 不适用 |
+
+> **codex 必须加绕过审批参数**，否则任何 MCP 工具调用都会失败
+> （`MCP tool call requires approval, but approval policy is never`）。
+> 安全性由外层容器/沙箱保证——**sidecar 应运行在隔离环境中**。
+
+---
+
+## 8. 信任等级（AI 面契约）
+
+| 等级 | 含义 |
+|---|---|
+| `read` | 只读取数据，不改变系统状态 |
+| `act` | 改变系统状态，但可回滚 |
+| `submit` | 产生外部可见/不可逆的结果 |
+
+- 工具声明 `minTrust`；目录按**会话信任度**过滤；执行时**二次校验**；**并把信任等级告知 agent**。
+- **权威动作不属于任何档位——它们根本不在工具目录里**（而不是「在目录里但挂高档位」）。前者可静态审计。
+
+---
+
+## 9. 变更约定
+
+| 变更类型 | 要求 |
+|---|---|
+| 新增可选字段 | 允许，`protocolVersion` 不变 |
+| 新增枚举值 | 允许，但消费方须容忍未知值 |
+| 删改字段 / 改语义 / 改必填 | **破坏性变更** → `protocolVersion` +1，并同步 `CHANGELOG.md` 与各语言 SDK 版本 |
+| schema 子集变更 | 需同步 `Capabilities.schemaKeywords`，平台在发布期据此拒绝越界 schema |

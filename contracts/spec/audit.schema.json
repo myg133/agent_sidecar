@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.agent-sidecar/v1/audit.schema.json",
+  "title": "L1 AuditEvent v1",
+  "description": "审计事件。sidecar 只发事件，**落库由平台负责**（业务状态在平台侧）。agent 与平台的权威动作同样落到平台自己的审计流水。",
+  "type": "object",
+  "$defs": {
+    "AuditEvent": {
+      "type": "object",
+      "required": ["event", "actorType", "runId", "attemptId"],
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$",
+          "description": "事件名，如 run.accepted / run.started / step.completed / tool.called / run.settled / run.lease_expired。"
+        },
+        "actorType": {
+          "enum": ["user", "service", "agent", "system"],
+          "description": "执行主体。与平台侧审计的 actor_type 语义对齐（user / ai / system ↔ user / agent / system）。"
+        },
+        "actorId": { "type": "string", "maxLength": 120 },
+        "engine": { "type": "string", "maxLength": 40 },
+        "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "stepRunId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "sessionId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "traceId": { "$ref": "envelope.schema.json#/$defs/Id" },
+        "toolName": { "type": "string", "maxLength": 80 },
+        "usage": { "$ref": "envelope.schema.json#/$defs/Usage" },
+        "result": { "type": "object" },
+        "error": { "$ref": "envelope.schema.json#/$defs/Error" },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "事件发生时间（UTC）。平台侧落库时以自己的时钟为准，不依赖此字段排序。"
+        }
+      }
+    },
+    "AuditEventList": {
+      "type": "object",
+      "required": ["items"],
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AuditEvent" },
+          "maxItems": 500
+        },
+        "nextOffset": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

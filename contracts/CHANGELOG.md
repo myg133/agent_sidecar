@@ -1,0 +1,45 @@
+# L1 运行时协议契约 · 变更记录
+
+本文件记录**契约正文的破坏性变更**。新增可选字段与新增枚举值不记在此（见 `spec/events.md` §9 变更约定）。
+
+## v1 — 2026-12-11
+
+首个版本。`protocolVersion = 1`。
+
+### 内容
+
+| 文件 | 内容 |
+|---|---|
+| `spec/envelope.schema.json` | 公共信封 + 共享 `$defs`：`Id` / `Runtime` / `Error` / `Usage` / `SchemaSubset` / `ReservedToolName` |
+| `spec/events.schema.json` | 流式事件 6 类：`turn` / `step_completed` / `tool_call` / `tool_result` / `heartbeat` / `settled`；附 `HeartbeatReceipt` |
+| `spec/tool.schema.json` | AI 面工具契约 `ToolSpec`、信任等级 `TrustLevel`（`read`/`act`/`submit`）、工具目录 `ToolCatalog` |
+| `spec/step.schema.json` | AI 面 `StepSpec` / `StepOutcome` / `StepAction`（`next`/`retry`/`finish`/`fail`/`suspend`） |
+| `spec/audit.schema.json` | 审计事件 `AuditEvent` / `AuditEventList` |
+| `spec/openapi.yaml` | 控制面 HTTP 端点（OpenAPI 3.1.0）：受理、查询、回调、心跳、取消、能力自描述 + 运维管理面 |
+
+### 关键决议（随 v1 冻结）
+
+1. **状态在平台侧**：sidecar 无状态，业务状态（run/attempt/step/租约/幂等/会话映射）全部由平台落库。
+2. **会话映射存平台侧**：sidecar 不持业务会话真相；`agentSessionId` 由平台持久化为 binding。
+3. **租约由平台持有**：sidecar 只能申请续租；租约过期 = 失业务写权，不是判死。
+4. **工具在平台侧执行**：sidecar 只负责把「我要调 tool X、参数 Y」转成一次合规、幂等、租约内的平台调用；agent 不持内部令牌、不直连业务 API。
+5. **双粒度**：`stepRunId` = 恢复单位（每步换新），`sessionId` = 上下文单位（跨步共用），`attemptId` = 执行单位（重送沿用、续跑换新）。
+6. **权威动作不在工具目录里**：不靠高档位拦截，靠目录缺失。
+7. **schema 子集白名单**：仅允许 `type/properties/required/additionalProperties/items/minItems/maxItems/description/minimum/maximum/minLength/maxLength/enum`；发布期拒绝，不运行期才炸。
+8. **FDE 会话语义**：一次对话 = 一个 session，归属客户 + 商机。
+
+### 修正记录（v1 发布前）
+
+| 日期 | 修正 | 发现方式 |
+|---|---|---|
+| 2026-12-11 | `TurnEvent` / `HeartbeatEvent` / `SettledEvent` 三个分支补声明 `callbackId`；`HeartbeatEvent` 补 `stepRunId` / `sessionId` | **S1 一致性套件抓到**：这三个分支的 `additionalProperties:false` 会把 sidecar 实际发出的 `callbackId` 判为非法字段 |
+| 2026-12-11 | `ToolResultEvent` 补声明 `sessionId`；注明它走 `tool_call` 的 HTTP 响应体（平台 → sidecar 方向） | 同上 |
+| 2026-12-11 | `Runtime.deadlineAt` / `HeartbeatReceipt.leaseUntil` 补 `pattern`（UTC RFC3339 秒精度） | **S1 负例抓到**：`format: date-time` 在多数工具链里只是**注解**、不被强制（jsonschema 默认不校验 `format`，且需额外装 `rfc3339-validator` 才有 `date-time` 检查器），`"not-a-time"` 能混过 |
+
+> 结论：**sidecar → 平台的每一条消息都是逻辑回调，都带幂等键**；契约必须与之对齐。
+> 另：**关键约束不能只写在 `format` 里**——要可强制就得给 `pattern`。
+
+### 已知待补（不阻塞 v1）
+
+- 信任等级的 FDE 具体档位映射（§7.2 #13）——`ToolSpec.minTrust` 字段已就位，枚举值待业务确认。
+- Rust 侧类型生成器选型（`typify` vs `openapi-generator`）——不影响契约本身。

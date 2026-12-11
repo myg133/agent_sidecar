@@ -1,0 +1,13 @@
+[package]
+name = "agent-sidecar-core"
+description = "L1 运行时的纯逻辑：时间、标识、引擎抽象、平台回调客户端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-sidecar-contracts = { path = "../contracts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time"] }

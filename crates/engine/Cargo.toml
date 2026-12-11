@@ -1,0 +1,10 @@
+[package]
+name = "agent-sidecar-engine"
+description = "外部 agent 的 JSONL 解析器（pi / codex）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-sidecar-core = { path = "../core" }
+serde_json = { workspace = true }

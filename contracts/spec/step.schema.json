@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.agent-sidecar/v1/step.schema.json",
+  "title": "L1 StepSpec v1",
+  "description": "AI 面契约：平台下发给 sidecar 的一步。step 是恢复单位；agent 的自由度只在 step 内部（§3.14）。",
+  "type": "object",
+  "$defs": {
+    "StepSpec": {
+      "type": "object",
+      "required": [
+        "stageId",
+        "stepId",
+        "stepRunId",
+        "instruction",
+        "tools",
+        "outputSchema"
+      ],
+      "additionalProperties": false,
+      "description": "一步的完整定义。平台拥有系统流程，sidecar 只负责把这一步执行完。",
+      "properties": {
+        "stageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Agent 配置版本内的阶段标识（业务定义，不是 FDE 的商机阶段）。"
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Agent 配置版本内的步骤标识。"
+        },
+        "stepRunId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "当前步骤的一次执行。下一步、业务重试、中断恢复均分配新 id。"
+        },
+        "instruction": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000,
+          "description": "给引擎的任务说明。"
+        },
+        "input": {
+          "type": "object",
+          "description": "结构化输入。平台先按 inputSchema 校验再下发。"
+        },
+        "inputSchema": {
+          "$ref": "envelope.schema.json#/$defs/SchemaDocument"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "tool.schema.json#/$defs/ToolSpec"
+          },
+          "maxItems": 32,
+          "description": "本步可用的业务工具。引擎侧按此声明注册同名工具。"
+        },
+        "outputSchema": {
+          "$ref": "envelope.schema.json#/$defs/SchemaDocument",
+          "description": "本步的结构化产出契约。引擎通过保留工具 complete_step 交付。"
+        },
+        "display": {
+          "enum": [
+            "none",
+            "provisional"
+          ],
+          "default": "none",
+          "description": "none=平台只转发工具事件与结构化结果；provisional=允许把本步引擎可见正文作为临时文本转发给用户，但完整结果仍以平台接收到的步骤输出为准。"
+        },
+        "localTools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "maxItems": 16,
+          "default": [],
+          "description": "显式允许的 sidecar 本地工具。受平台授权资源根与沙箱限制；不自动继承引擎内置工具。"
+        },
+        "retry": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "本步的重试策略（平台侧裁决）。",
+          "properties": {
+            "maxAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10,
+              "default": 1
+            },
+            "backoffSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600,
+              "default": 0
+            }
+          }
+        }
+      }
+    },
+    "StepOutcome": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false,
+      "description": "一步的执行结果。由引擎的 complete_step 产出，经 sidecar 校验后回传平台。",
+      "properties": {
+        "status": {
+          "enum": [
+            "submitted",
+            "missing_output"
+          ],
+          "description": "missing_output=引擎结束了但没交付合法输出，由平台决定重试或失败。"
+        },
+        "output": {
+          "type": "object",
+          "description": "符合 outputSchema 的结构化产出。"
+        },
+        "error": {
+          "$ref": "envelope.schema.json#/$defs/Error"
+        }
+      }
+    },
+    "StepAction": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false,
+      "description": "平台对已完成一步的裁决。next/retry 带下一步定义；finish/fail 结算；suspend 进入等待。",
+      "properties": {
+        "action": {
+          "enum": [
+            "next",
+            "retry",
+            "finish",
+            "fail",
+            "suspend"
+          ]
+        },
+        "step": {
+          "$ref": "#/$defs/StepSpec"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error": {
+          "$ref": "envelope.schema.json#/$defs/Error"
+        },
+        "waitId": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "action=suspend 时的等待条件标识；run 保持可恢复。"
+        }
+      }
+    }
+  }
+}

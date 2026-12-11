@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""假 agent：冒充外部 agent 进程的 JSONL 输出。
+
+**它只负责「像真 agent 一样吐 JSONL」**，不负责任何协议逻辑——协议逻辑属于被测的
+sidecar 实现。一致性套件把它当作被拉起的子进程，用五种模式覆盖不同失败路径。
+
+输出形态严格对齐真实 agent（fb_agent m6 §16.1 实测样本）：
+
+- ``--format pi``    → ``pi --print --mode json``：会话 id 在首条 ``session.id``；
+  文本增量是 **token 级**（``message_update`` + ``assistantMessageEvent.type=="text_delta"``）；
+  结束标志是 ``agent_end``（消息）与 ``agent_settled``（进程收尾）。
+- ``--format codex`` → ``codex exec --json``：会话 id 在首条 ``thread.started.thread_id``；
+  **无 token 增量**，只有 ``item.completed`` 的 ``item.type=="agent_message"`` 整段；
+  工具调用以 ``item.type=="mcp_tool_call"`` 出现在 JSONL 里。
+
+五种模式：
+
+======== ========================================================== 覆盖路径
+normal   正常输出完整事件序列并正常结束                            happy path
+slow     每个事件间隔 ``--delay`` 秒                              取消 / 超时
+hang     吐一点增量后永不退出，只能靠 kill 收场                    死锁 / 孤儿回收
+crash    吐一半后非零退出                                         崩溃 / 部分输出
+badjson  输出非法 JSON 行                                        解析错误（不得静默丢弃）
+==========
+
+用法::
+
+    python fake_agent.py --mode normal --format pi
+    python fake_agent.py --mode hang --format codex --tool-call read_customer
+
+额外开关：
+
+- ``--tool-call NAME``  让引擎请求一次工具（仅 codex 形态承载；pi 的工具走 MCP 通道）
+- ``--no-complete``     不交付结构化结果 → 对应 ``step_completed.status = missing_output``
+- ``--deltas N``        增量条数
+- ``--text TEXT``       最终文本内容（须是合法 JSON，才能被当作步骤输出解析）
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import uuid
+
+MODES = ("normal", "slow", "hang", "crash", "badjson")
+FORMATS = ("pi", "codex")
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def emit(record: dict) -> None:
+    sys.stdout.write(json.dumps(record, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def emit_raw(line: str) -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="假 agent：输出模拟的 agent JSONL")
+    ap.add_argument("--mode", choices=MODES, default="normal")
+    ap.add_argument("--format", dest="fmt", choices=FORMATS, default="pi")
+    ap.add_argument("--delay", type=float, default=0.05, help="slow 模式下每个事件的间隔秒")
+    ap.add_argument("--tool-call", default=None, help="请求一次指定工具")
+    ap.add_argument("--tool-args", default=None, help="工具入参（JSON 字符串），用于越界边界用例")
+    ap.add_argument("--no-complete", action="store_true", help="不交付结构化结果")
+    ap.add_argument("--deltas", type=int, default=3, help="增量条数")
+    ap.add_argument("--text", default=None, help="最终文本（JSON 字符串）")
+    args, _unknown = ap.parse_known_args(argv)
+    try:
+        args.tool_arg_obj = json.loads(args.tool_args) if args.tool_args else {}
+    except Exception:
+        args.tool_arg_obj = {}
+    return args
+
+
+# ── pi 形态 ──────────────────────────────────────────────────────────────
+
+
+def run_pi(args: argparse.Namespace, sid: str, text: str) -> None:
+    emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
+    emit({"type": "agent_start"})
+    emit({"type": "turn_start"})
+    emit({"type": "message_start", "message": {"role": "user", "content": []}})
+    emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+    emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
+    for i in range(max(1, args.deltas)):
+        emit(
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 0,
+                    "delta": text if i == args.deltas - 1 else "",
+                },
+            }
+        )
+    emit({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0}})
+    content = [] if args.no_complete else [{"type": "text", "text": text}]
+    emit({"type": "message_end", "message": {"role": "assistant", "content": content}})
+    emit({"type": "turn_end", "message": {"role": "assistant", "content": content}, "toolResults": []})
+    emit({"type": "agent_end", "messages": []})
+    emit({"type": "agent_settled", "aborted": False})
+
+
+# ── codex 形态 ───────────────────────────────────────────────────────────
+
+
+def run_codex(args: argparse.Namespace, tid: str, text: str) -> None:
+    emit({"type": "thread.started", "thread_id": tid})
+    emit({"type": "turn.started"})
+    emit({"type": "item.completed", "item": {"id": "item_0", "type": "reasoning", "text": "…"}})
+    if args.tool_call:
+        emit(
+            {
+                "type": "item.started",
+                "item": {
+                    "id": "item_1",
+                    "type": "mcp_tool_call",
+                    "server": "platform",
+                    "tool": args.tool_call,
+                    "arguments": getattr(args, "tool_arg_obj", {}),
+                    "status": "in_progress",
+                },
+            }
+        )
+        emit(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "item_1",
+                    "type": "mcp_tool_call",
+                    "server": "platform",
+                    "tool": args.tool_call,
+                    "arguments": {},
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                    "status": "completed",
+                },
+            }
+        )
+    for i in range(max(1, args.deltas)):
+        emit(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": f"item_msg_{i}",
+                    "type": "agent_message",
+                    "text": text if i == args.deltas - 1 else "",
+                },
+            }
+        )
+    emit({"type": "turn.completed", "usage": {"input_tokens": 13144, "output_tokens": 5}})
+
+
+# ── 模式驱动 ─────────────────────────────────────────────────────────────
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    sid = str(uuid.uuid4())
+    text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)
+
+    def emit_start() -> None:
+        if args.fmt == "pi":
+            run_pi(args, sid, text)
+        else:
+            run_codex(args, sid, text)
+
+    if args.mode == "normal":
+        emit_start()
+        return 0
+
+    if args.mode == "slow":
+        # 先吐一条 session 让对端拿到会话 id，再按间隔慢速吐增量
+        if args.fmt == "pi":
+            emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
+            emit({"type": "agent_start"})
+            emit({"type": "turn_start"})
+            emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            for i in range(200):
+                emit(
+                    {
+                        "type": "message_update",
+                        "assistantMessageEvent": {
+                            "type": "text_delta",
+                            "contentIndex": 0,
+                            "delta": f"chunk-{i}",
+                        },
+                    }
+                )
+                time.sleep(args.delay)
+        else:
+            emit({"type": "thread.started", "thread_id": sid})
+            emit({"type": "turn.started"})
+            for i in range(200):
+                emit(
+                    {
+                        "type": "item.completed",
+                        "item": {"id": f"item_msg_{i}", "type": "agent_message", "text": f"chunk-{i}"},
+                    }
+                )
+                time.sleep(args.delay)
+        return 0
+
+    if args.mode == "hang":
+        # 吐一点增量后永不退出——只能靠 kill 收场
+        if args.fmt == "pi":
+            emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
+            emit({"type": "agent_start"})
+            emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "…"}})
+        else:
+            emit({"type": "thread.started", "thread_id": sid})
+            emit({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "…"}})
+        sys.stdout.flush()
+        while True:
+            time.sleep(0.2)
+
+    if args.mode == "crash":
+        # 吐一半后非零退出
+        if args.fmt == "pi":
+            emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
+            emit({"type": "agent_start"})
+            emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "半"}})
+        else:
+            emit({"type": "thread.started", "thread_id": sid})
+            emit({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "半"}})
+        sys.stdout.flush()
+        time.sleep(0.05)
+        os._exit(3)  # 模拟异常退出，不走清理
+
+    if args.mode == "badjson":
+        # 合法 → 非法 → 合法：解析器必须报错，而不是静默丢弃
+        if args.fmt == "pi":
+            emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
+            emit({"type": "agent_start"})
+        else:
+            emit({"type": "thread.started", "thread_id": sid})
+        emit_raw('{"type":"item.completed","item":{"type":"agent_message","text":"ok"')
+        emit_raw("this is not json at all")
+        emit_raw('{"type":"turn.completed","usage":{}}')
+        sys.stdout.flush()
+        time.sleep(0.05)
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

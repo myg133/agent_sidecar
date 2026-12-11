@@ -1,0 +1,10 @@
+[package]
+name = "agent-sidecar-lifecycle"
+description = "进程生命周期：工作目录隔离、KillAll、孤儿回收"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

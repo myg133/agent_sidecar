@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.agent-sidecar/v1/tool.schema.json",
+  "title": "L1 ToolSpec v1",
+  "description": "AI 面契约：业务工具的声明。平台声明 → sidecar 注册 → agent 消费，单向生成（§3.21）。服务端工具与 agent 侧工具对模型完全同构。",
+  "type": "object",
+  "$defs": {
+    "TrustLevel": {
+      "enum": [
+        "read",
+        "act",
+        "submit"
+      ],
+      "description": "按「对系统的影响」分级，而非按技术手段。目录按会话信任度过滤，执行时二次校验，并把等级告知 agent（§3.21）。**权威动作不属于任何档位——它们根本不在工具目录里。**"
+    },
+    "Scope": {
+      "enum": [
+        "platform",
+        "agent",
+        "local"
+      ],
+      "description": "工具作用域：platform=平台业务工具（经平台回调执行）；agent=引擎自带；local=sidecar 本地工具（受授权资源根与沙箱限制）。"
+    },
+    "ToolSpec": {
+      "type": "object",
+      "required": [
+        "name",
+        "description",
+        "scope",
+        "inputSchema",
+        "minTrust"
+      ],
+      "additionalProperties": false,
+      "description": "一个工具的完整声明。",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "工具名。执行引用仅在平台注册表内解析；agent 的 tool name 只能匹配当前 step 声明过的工具。complete_step 为保留名。"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "展示名（给人与模型读）。"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "工具说明。模型据此决定是否调用——写得含糊，模型就会乱调。"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "inputSchema": {
+          "$ref": "envelope.schema.json#/$defs/SchemaDocument"
+        },
+        "outputSchema": {
+          "$ref": "envelope.schema.json#/$defs/SchemaDocument"
+        },
+        "minTrust": {
+          "$ref": "#/$defs/TrustLevel",
+          "description": "执行该工具所需的最低信任度。低于此值的会话在目录中看不到它。"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 600000,
+          "description": "单次调用超时。"
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "给模型看的附加标注（只读提示、幂等提示等）。",
+          "properties": {
+            "readOnlyHint": {
+              "type": "boolean",
+              "default": false
+            },
+            "idempotentHint": {
+              "type": "boolean",
+              "default": false
+            },
+            "destructiveHint": {
+              "type": "boolean",
+              "default": false,
+              "description": "标注破坏性操作。仅作提示，不构成授权——授权由 minTrust 与目录过滤决定。"
+            }
+          }
+        }
+      }
+    },
+    "ToolCatalog": {
+      "type": "object",
+      "required": [
+        "tools",
+        "trustLevel"
+      ],
+      "additionalProperties": false,
+      "description": "一个会话可见的工具目录。按会话信任度过滤后下发。",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolSpec"
+          },
+          "maxItems": 64
+        },
+        "trustLevel": {
+          "$ref": "#/$defs/TrustLevel",
+          "description": "本次会话允许的最高信任度——必须同时告知 agent，让它知道自己能做什么、不能做什么。"
+        }
+      }
+    }
+  }
+}

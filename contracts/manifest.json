@@ -1,0 +1,18 @@
+{
+  "contract": "agent-sidecar-l1",
+  "version": "v1",
+  "protocolVersion": 1,
+  "note": [
+    "下游项目 pin 本契约时存本文件到自己的 contracts.lock，并比对 sha256。",
+    "本文件只记录元数据与哈希，不含契约正文（正文随版本演进，避免本地副本过期误导）。",
+    "契约正文真值在 spec/ 下；改动正文必须 bump version 并写 CHANGELOG.md。"
+  ],
+  "files": {
+    "spec/envelope.schema.json": "29b788aa2576369a7bd4328b76f13a2d4c3dbc645f10324429e9f6baaa0a0972",
+    "spec/events.schema.json": "be7cd04d7d9d02bc523e0a7fbfdb25800534ce055a056edfc1494aa4d6c20e34",
+    "spec/tool.schema.json": "7fcca5cf2302f358e4fc007993c809aa1661ecd6fd117bec9d7148d81c00287b",
+    "spec/step.schema.json": "670aa838edb39436654a836138f63dffab036607317755272579240a9347d0c2",
+    "spec/audit.schema.json": "8b1d867c896b55ca2cf4221cd930df921db95cdf4bec6b6ea7b94cbace894515",
+    "spec/openapi.yaml": "dc4394f4674534f55d10e13731d9f58fc64fb2b6bc541accfb361301fd49467a"
+  }
+}

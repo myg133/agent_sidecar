@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.agent-sidecar/v1/envelope.schema.json",
+  "title": "L1 Envelope v1",
+  "description": "L1 运行时协议的唯一公共信封。派发、回调、流式事件、审计共用。协议破坏性变更必须 bump protocolVersion。",
+  "type": "object",
+  "required": [
+    "protocolVersion",
+    "kind"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "protocolVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "信封结构版本。sidecar 不支持时返回 422 UNSUPPORTED_VERSION；无状态多副本下每次派发都必须带（§3.20）。"
+    },
+    "kind": {
+      "$ref": "#/$defs/Kind"
+    },
+    "runId": {
+      "$ref": "#/$defs/Id",
+      "description": "一次业务任务的稳定标识，由平台生成。业务主键。"
+    },
+    "attemptId": {
+      "$ref": "#/$defs/Id",
+      "description": "一次完整执行。受理幂等键：同键同体重送返回原受理回执，同键异体返回 409 IDEMPOTENCY_CONFLICT。进程中断后续跑换新。"
+    },
+    "stepRunId": {
+      "$ref": "#/$defs/Id",
+      "description": "一次步骤执行。恢复单位：下一步 / 业务重试 / 中断恢复都换新。"
+    },
+    "sessionId": {
+      "$ref": "#/$defs/Id",
+      "description": "一次对话会话，跨 run 复用。上下文单位。FDE 语义：一次对话 = 一个 session，归属客户 + 商机。"
+    },
+    "traceId": {
+      "$ref": "#/$defs/Id",
+      "description": "链路追踪标识，贯穿全部消息。"
+    },
+    "callbackId": {
+      "$ref": "#/$defs/Id",
+      "description": "一次逻辑回调。回调幂等键：重送沿用原 id 与原请求体，平台重放已提交的决定。"
+    },
+    "runtime": {
+      "$ref": "#/$defs/Runtime"
+    },
+    "payload": {
+      "type": "object",
+      "description": "业务负载；结构由 kind 决定。"
+    }
+  },
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "通用标识。"
+    },
+    "Kind": {
+      "enum": [
+        "run",
+        "turn",
+        "step_completed",
+        "tool_call",
+        "tool_result",
+        "heartbeat",
+        "settled",
+        "audit"
+      ],
+      "description": "信封类别。"
+    },
+    "Runtime": {
+      "type": "object",
+      "required": [
+        "engine"
+      ],
+      "additionalProperties": false,
+      "description": "执行参数。全部由平台下发——sidecar 无状态，控制面决策必须是纯函数（§3.17）。",
+      "properties": {
+        "engine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "引擎标识（pi / codex / ...）。平台下发，sidecar 不得自行选择。"
+        },
+        "engineVersion": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "modelToken": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "平台签发的短期模型令牌（绑定 runId/attemptId/modelId 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得回传给 agent。"
+        },
+        "budgetSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "整个 attempt 的执行预算，跨步骤累计，先到者为准。"
+        },
+        "deadlineAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+          "description": "平台设定的绝对截止时间，涵盖排队。UTC 的 RFC3339 秒精度（…Z）。同时给出 pattern 是因为 format 在多数工具链里只是注解、不会被强制。"
+        },
+        "heartbeatIntervalSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "sidecar 心跳间隔，必须小于平台租期。"
+        },
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxCost": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "additionalProperties": false,
+      "description": "结构化错误。tool_result 的可修正错误用 HTTP 200 携带本对象，retryable=true 表示 agent 可修正后重发。",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "details": {
+          "type": "object"
+        },
+        "retryable": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "Usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "SchemaSubset": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false,
+      "description": "协议允许的 JSON Schema 关键字子集（§3.12）。发布时校验，子集外一律拒绝；不运行期才炸。",
+      "properties": {
+        "type": {
+          "enum": [
+            "object",
+            "array",
+            "string",
+            "number",
+            "integer",
+            "boolean",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SchemaSubset"
+          }
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
+        "additionalProperties": {
+          "type": "boolean",
+          "description": "业务 schema 建议一律 false；模型产出稳定性依赖它。"
+        },
+        "items": {
+          "$ref": "#/$defs/SchemaSubset"
+        },
+        "minItems": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxItems": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minimum": {
+          "type": "number"
+        },
+        "maximum": {
+          "type": "number"
+        },
+        "minLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enum": {
+          "type": "array",
+          "items": {},
+          "maxItems": 256,
+          "description": "枚举优于自由字符串：模型产出稳定性更高。"
+        }
+      }
+    },
+    "ReservedToolName": {
+      "const": "complete_step",
+      "description": "保留工具名：参数取当前 step 的 outputSchema，调用后结束本轮引擎执行，由 runner 读取输出并发送 step_completed。业务不得占用该名。"
+    },
+    "SchemaDocument": {
+      "x-rust-type": "serde_json::Value",
+      "description": "**用户提供的 JSON Schema 文档**（不透明 JSON）。它必须落在 `SchemaSubset` 描述的子集内——由发布期校验器把关（`contracts/tools/validate.py` 与 `Capabilities.schemaKeywords`）。SDK 按不透明 JSON 处理，不强制调用方构造固定结构。"
+    }
+  }
+}

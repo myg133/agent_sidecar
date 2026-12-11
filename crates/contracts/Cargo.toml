@@ -1,0 +1,10 @@
+[package]
+name = "agent-sidecar-contracts"
+description = "L1 运行时协议的类型定义（对应 contracts/spec/**）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
