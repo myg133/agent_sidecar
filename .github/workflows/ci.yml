@@ -12,7 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # 工具链版本钉死：生成器要过 rustfmt，版本漂移会让 `gen-rust.py --check` 在 CI 里误报漂移。
+      # 注意：该 action 用 --profile minimal 装工具链，版本 tag 不自带 rustfmt/clippy，必须显式声明。
       - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: 格式化检查
         run: cargo fmt --all -- --check
@@ -57,6 +60,8 @@ jobs:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@1.96.0
         if: matrix.impl == 'rust'
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: matrix.impl == 'rust'
       - name: 安装依赖
