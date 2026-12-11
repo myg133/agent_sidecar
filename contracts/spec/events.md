@@ -82,6 +82,10 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `UNSUPPORTED_VERSION` | 422 | 协议版本不支持 | 换兼容实例重试 |
 | `INVALID_PAYLOAD` | 422 | 信封或消息结构无效 | 停止，按协议错误处理 |
 | `AI_OUTPUT_INVALID` | 422 | 引擎未产出合法结构 | 平台裁决重试或失败 |
+| `STEP_NEXT_UNSUPPORTED` | 422 | 平台回 `next` 但没带下一步定义 | 停止（平台补定义后重派） |
+| `STEP_RETRY_MISSING_STEP` | 422 | 平台回 `retry` 但没带步骤定义 | 停止（平台补定义后重派） |
+| `STEP_RUN_ID_REUSED` | 422 | 下一步复用了旧 `stepRunId` | 停止（平台换新 id 后重派） |
+| `STEP_SPEC_INVALID` | 422 | 下一步定义不符合 `StepSpec` | 停止（平台修定义后重派） |
 | `TOOL_RETRYABLE` | 200 | 工具可修正错误 | 修正后新逻辑调用 |
 | 限流 / 上游 | 429 / 5xx | 暂时不可用 | **在截止时间内有界退避**，沿用同一 `callbackId` 与请求体；已发出但结果未知的写调用优先**重放取回回执** |
 

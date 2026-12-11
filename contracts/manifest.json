@@ -11,7 +11,7 @@
     "spec/envelope.schema.json": "448995fd9bb93f0f3207409575ef849c84698f575073ba9c36784a65f92cdfba",
     "spec/events.schema.json": "5c68f69eb493ff5cc7a5eda2e34aeb79efb836594e8f2eafbc747727a39bcad3",
     "spec/tool.schema.json": "c19ff684a54c125f94f2fbf47bc9d920aeb06db7732a9be806f8b67624283d60",
-    "spec/step.schema.json": "a5eb23041b82dbac30cb05c8e64b6896ccad4df3df4bcb924680ce900d1be0c0",
+    "spec/step.schema.json": "c0abc7e4b75866c4fb61c8d033290de15e0442f6c6a16d7ff7f222735949484f",
     "spec/audit.schema.json": "8b1d867c896b55ca2cf4221cd930df921db95cdf4bec6b6ea7b94cbace894515",
     "spec/openapi.yaml": "a71542098f26ca7c4d503fc9e80a21e1b3d95a5f3542c795f901527a85bb524e"
   }

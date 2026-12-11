@@ -39,6 +39,7 @@
 | 2026-12-11 | 新增 `$defs/SchemaDocument`（不透明 JSON，`x-rust-type: serde_json::Value`）；`ToolSpec.inputSchema` / `ToolSpec.outputSchema` / `StepSpec.inputSchema` / `StepSpec.outputSchema` 四个用法点由 `SchemaSubset` 改为 `SchemaDocument`（`SchemaSubset` 保留为「子集规则」定义，仍照常生成） | **S3 契约代码生成**暴露：用户提供的 schema 文档是**不透明 JSON**，强生成固定结构会让 SDK 侧无法表达；「必须落在子集内」改由**发布期**校验器把关（`validate.py` + `Capabilities.schemaKeywords`），运行期不再强校验结构 |
 | 2026-12-11 | `events.schema.json` 补 `x-rust-name: CallbackEvent`（生成器注解，不影响线格式） | S3 生成器需要稳定的 Rust 类型名，不从文件名/标题推断 |
 
+| 2026-12-11 | `StepAction` 明确：**`next`/`retry` 必须带 `step`**（缺定义显式失败，不得当 `finish` 收尾）；人读版错误码表补 `STEP_NEXT_UNSUPPORTED` / `STEP_RETRY_MISSING_STEP` / `STEP_RUN_ID_REUSED` / `STEP_SPEC_INVALID` | **多步推进落地时暴露**：schema 里 `step` 不是必填 → `{"action":"next"}` 是合法消息却推不动；两个实现可以各行其是（一个失败、一个忽略）——正是「可平替」要防的分叉。schema 表达不了条件必填（生成器也不支持 `if/then`），故用描述 + 错误码表写死语义 |
 > 结论：**sidecar → 平台的每一条消息都是逻辑回调，都带幂等键**；契约必须与之对齐。
 > 另：**关键约束不能只写在 `format` 里**——要可强制就得给 `pattern`。
 

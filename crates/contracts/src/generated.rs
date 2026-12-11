@@ -962,11 +962,12 @@ pub enum StepActionAction {
     Suspend,
 }
 
-/// 平台对已完成一步的裁决。next/retry 带下一步定义；finish/fail 结算；suspend 进入等待。
+/// 平台对已完成一步的裁决。**next/retry 必须带下一步定义（step）**——缺定义无法推进，sidecar 须显式失败（STEP_NEXT_UNSUPPORTED / STEP_RETRY_MISSING_STEP），**不得当成 finish 收尾**（那等于谎报完成）。finish/fail 结算；suspend 进入等待。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepAction {
     #[serde(rename = "action")]
     pub action: StepActionAction,
+    /// 下一步的定义。action 为 next/retry 时**必填**；action 为 finish/fail/suspend 时不带。
     #[serde(rename = "step", default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepSpec>,
     #[serde(rename = "result", default, skip_serializing_if = "Option::is_none")]
