@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 42/42（349.90s）、Python 42/42（352.63s）——同一套用例，两种实现，互为可平替。**
+**当前状态：Rust 42/42、Python 42/42（Windows 本地 349.90s / 352.63s；Linux CI 16.90s / 17.96s）——同一套用例，两种实现，互为可平替。**
 
 > 换自己的实现只需改 `conftest.py` 里的 `_sidecar_cmd()`，套件本身不感知被测实现的语言与内部结构。
 
