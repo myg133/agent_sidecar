@@ -94,9 +94,44 @@ async fn main() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    axum::serve(listener, app).await.expect("HTTP 服务异常退出");
+    let server = axum::serve(listener, app);
 
-    // 正常退出路径：杀光所有 run
+    // 退出时杀光所有 run —— P0 不变式。
+    //
+    // Linux 上停止进程的标准方式是 SIGTERM，而它的**默认动作是立刻终止进程**：
+    // `axum::serve` 永远不会返回，下面的 kill_all 也就永远不会执行——
+    // 由 sidecar 拉起的 agent 进程会变成孤儿继续运行（白烧 token，工作目录也不释放）。
+    // 所以必须显式接住信号，走同一条「先杀光 run、再退出」的路径。
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("注册 SIGTERM 处理器失败");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("[agent-sidecar] 收到 Ctrl+C：杀光所有 run 后退出");
+            }
+            _ = sigterm.recv() => {
+                eprintln!("[agent-sidecar] 收到 SIGTERM：杀光所有 run 后退出");
+            }
+            res = server => {
+                res.expect("HTTP 服务异常退出");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("[agent-sidecar] 收到 Ctrl+C：杀光所有 run 后退出");
+            }
+            res = server => {
+                res.expect("HTTP 服务异常退出");
+            }
+        }
+    }
+
+    // 所有退出路径（正常结束 / Ctrl+C / SIGTERM）统一杀光所有 run
     sidecar.kill_all().await;
 }
 

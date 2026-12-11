@@ -81,3 +81,4 @@ Windows 本地全绿、只有 Linux CI 才暴露的差异——这类盲区正�
 |---|---|---|
 | Unix 上 `kill(0, sig)` 是**进程组操作** | `process_alive(0)` 恒为真；`terminate(0)` 会向**整个进程组**广播 SIGTERM+SIGKILL——连 sidecar 自己一起杀掉。触发路径：`run.json` 里 pid 异常为 0（文件损坏/被手改）→ 孤儿回收器误杀进程组。Linux CI 上表现为测试进程被 143（SIGTERM）打死 | `process_alive` / `terminate` 在进平台分支之前先挡掉 `pid == 0` |
 | Unix 僵尸进程语义 | 被 kill 但未 `wait()` 的子进程仍在进程表里，`kill(pid, 0)` 仍返回成功 → 「进程已被回收」的断言在 Linux 上必然超时失败 | 测试先 `child.wait()` 回收僵尸再轮询；生产侧 sidecar 杀引擎时本来就有 `wait()` ✓ |
+| 「退出时杀光所有 run」没在 SIGTERM 路径上实现 | `main.rs` 只在 `axum::serve` 正常返回后调 `kill_all()`；而 Linux 上 SIGTERM 的默认动作是**立刻终止进程** → serve 永不返回 → 引擎进程变孤儿继续烧 token——正是该 crate 自己在注释里写的后果。Windows 没有 SIGTERM，本地永远测不到 | 显式接住 SIGTERM / Ctrl+C，三条退出路径统一先 `kill_all()` 再退出 |
