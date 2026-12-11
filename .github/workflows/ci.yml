@@ -34,6 +34,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # 生成器要过 rustfmt 才能产出与 `cargo fmt --check` 一致的生成物，
+      # 因此这个作业也需要 Rust 工具链（版本与 rust 作业保持一致）。
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt, clippy
       - name: 安装依赖
         run: pip install jsonschema pyyaml pytest httpx
       - name: 契约校验（schema 元校验 + $ref 解析 + 一致性）
