@@ -72,3 +72,12 @@ target/release/agent-sidecar \
 | axum 路由参数语法 | 用了 axum 0.8+ 的 `{run_id}`，而本项目是 axum 0.7（`:run_id`）→ **所有带 run_id 的端点一律 404** | 5 处路由改回 `:run_id` |
 | `Content-Length` 按字符截断 | 用 `chars().take(n)` 截 HTTP body，中文 body 会算错 | 改按字节截断 |
 | `deadlineAt` 用本地时间解释 | UTC 字符串被当本地时间 → 东八区下早 8 小时 → 立刻超时 | 用 UTC 语义（`timegm`） |
+
+## 被 Linux CI 抓到的 Rust 侧缺陷（留档）
+
+Windows 本地全绿、只有 Linux CI 才暴露的差异——这类盲区正是「只在开发机上验证过」的代价。
+
+| 缺陷 | 表现 | 修正 |
+|---|---|---|
+| Unix 上 `kill(0, sig)` 是**进程组操作** | `process_alive(0)` 恒为真；`terminate(0)` 会向**整个进程组**广播 SIGTERM+SIGKILL——连 sidecar 自己一起杀掉。触发路径：`run.json` 里 pid 异常为 0（文件损坏/被手改）→ 孤儿回收器误杀进程组。Linux CI 上表现为测试进程被 143（SIGTERM）打死 | `process_alive` / `terminate` 在进平台分支之前先挡掉 `pid == 0` |
+| Unix 僵尸进程语义 | 被 kill 但未 `wait()` 的子进程仍在进程表里，`kill(pid, 0)` 仍返回成功 → 「进程已被回收」的断言在 Linux 上必然超时失败 | 测试先 `child.wait()` 回收僵尸再轮询；生产侧 sidecar 杀引擎时本来就有 `wait()` ✓ |

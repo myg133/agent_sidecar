@@ -89,6 +89,12 @@ impl WorkRoot {
 /// **Windows 上不能用 `kill(pid, 0)` 之类的信号探测**——必须走 Win32 API
 /// （`OpenProcess` + `GetExitCodeProcess`）。这是 fb_agent 在 Go 上踩过的同一个坑。
 pub fn process_alive(pid: u32) -> bool {
+    // pid 0 不是真实进程。Unix 上 `kill(0, sig)` 是**进程组操作**（0 = 调用方所在
+    // 进程组）：拿它做探测会把「自己还活着」误判成 true；拿它做终止会**误杀整个
+    // 进程组**（连 sidecar 自己一起）。这里直接挡在平台分支之前。
+    if pid == 0 {
+        return false;
+    }
     #[cfg(windows)]
     {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -129,6 +135,10 @@ pub fn process_alive(pid: u32) -> bool {
 
 /// 终止进程。
 pub fn terminate(pid: u32) {
+    // 同 process_alive：pid 0 是进程组语义，绝不能发信号过去。
+    if pid == 0 {
+        return;
+    }
     #[cfg(windows)]
     {
         const PROCESS_TERMINATE: u32 = 0x0001;
@@ -237,7 +247,9 @@ mod tests {
 
         let reaped = root.reap_orphans();
         assert_eq!(reaped, vec![pid], "应回收该孤儿进程");
-        // 回收后进程不再存活
+        // 回收后进程不再存活。**Unix 上必须先 wait() 回收僵尸**——没被 wait 的
+        // 僵尸仍在进程表里，kill(pid, 0) 依然返回成功，直接轮询会误判「还活着」。
+        let _ = child.wait();
         let mut gone = false;
         for _ in 0..50 {
             if !process_alive(pid) {
@@ -247,8 +259,6 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(gone, "孤儿进程未被终止");
-        let _ = child.kill();
-        let _ = child.wait();
         let _ = fs::remove_dir_all(&tmp);
     }
 
