@@ -7,7 +7,7 @@
   "type": "object",
   "required": ["protocolVersion", "kind"],
   "properties": {
-    "protocolVersion": { "type": "integer", "const": 1 },
+    "protocolVersion": { "type": "integer", "const": 2 },
     "kind": { "enum": ["turn", "step_completed", "tool_call", "tool_result", "heartbeat", "settled"] }
   },
   "oneOf": [
@@ -24,7 +24,7 @@
       "required": ["protocolVersion", "kind", "runId", "attemptId"],
       "additionalProperties": false,
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "turn" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -66,7 +66,7 @@
       "additionalProperties": false,
       "description": "一步执行完毕。平台回 StepAction（next/retry/finish/fail/suspend）——这是系统流程与 agent 流程的唯一交接点（§3.14）。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "step_completed" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -95,7 +95,7 @@
       "additionalProperties": false,
       "description": "sidecar 请求平台执行一个业务工具。工具在平台侧执行（§3.4）。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "tool_call" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -125,7 +125,7 @@
       "additionalProperties": false,
       "description": "平台对 tool_call 的回执（**平台 → sidecar 方向**，走 tool_call 的 HTTP 响应体）。result 与 error 二选一；可修正错误用 HTTP 200 + error.retryable=true，agent 修正后发起新逻辑调用（换新 callbackId）。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "tool_result" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -144,7 +144,7 @@
       "additionalProperties": false,
       "description": "sidecar 保活。租期由平台持有，sidecar 只能申请续租、不能自行延长（§3.16 ①）。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "heartbeat" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -163,7 +163,7 @@
       "additionalProperties": false,
       "description": "执行单元收尾。sidecar 在清理进程与会话锁之后才发；平台幂等确认（ack）。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "kind": { "const": "settled" },
         "runId": { "$ref": "envelope.schema.json#/$defs/Id" },
         "attemptId": { "$ref": "envelope.schema.json#/$defs/Id" },
@@ -189,7 +189,7 @@
       "additionalProperties": false,
       "description": "平台对心跳的回执。租约用平台数据库时间计算；重复心跳不重复续租。",
       "properties": {
-        "protocolVersion": { "type": "integer", "const": 1 },
+        "protocolVersion": { "type": "integer", "const": 2 },
         "command": {
           "enum": ["continue", "stop"],
           "description": "stop 表示立即中止本地执行并回报 settled{cancelled}。"

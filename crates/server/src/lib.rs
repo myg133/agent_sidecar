@@ -46,6 +46,55 @@ pub struct EngineConfig {
     pub command: Vec<String>,
     #[serde(default = "default_parser")]
     pub parser: String,
+    /// 模型配置注入到**哪些环境变量**——不同引擎（pi / codex）认的名字不一样，
+    /// 由部署方声明。平台下发的 `modelId` / `baseUrl` / `modelToken` 按这里映射注入。
+    /// 不配 = 引擎用自己那份模型配置（与 v1 行为一致）。
+    #[serde(default)]
+    pub model_env: Option<ModelEnv>,
+}
+
+/// 模型配置的环境变量映射（值是**变量名**，不是值本身）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelEnv {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// 本 sidecar 受理的协议版本。
+/// v2 引入 `runtime.baseUrl` 与「令牌可注入引擎进程」的语义；v1 仍受理
+/// （旧平台不发那两个字段，行为与从前一致）。
+const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[1, PROTOCOL_VERSION];
+
+/// 把平台下发的模型配置注入引擎进程的环境变量。
+///
+/// 令牌只进**子进程的环境**（内存），不落盘、不写日志、不进回调负载。
+/// 引擎没配 `model_env` → 外部 agent 用自己那份模型配置（与 v1 一致）。
+fn apply_model_env(cmd: &mut Command, engine_cfg: &EngineConfig, runtime: &Runtime) {
+    for (name, value) in model_env_pairs(engine_cfg, runtime) {
+        cmd.env(name, value);
+    }
+}
+
+/// 模型配置 → 环境变量（名字, 值）。平台下发什么就映射什么，缺的不补。
+fn model_env_pairs(engine_cfg: &EngineConfig, runtime: &Runtime) -> Vec<(String, String)> {
+    let Some(map) = &engine_cfg.model_env else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let (Some(name), Some(value)) = (&map.model, &runtime.model_id) {
+        pairs.push((name.clone(), value.clone()));
+    }
+    if let (Some(name), Some(value)) = (&map.base_url, &runtime.base_url) {
+        pairs.push((name.clone(), value.clone()));
+    }
+    if let (Some(name), Some(value)) = (&map.token, &runtime.model_token) {
+        pairs.push((name.clone(), value.clone()));
+    }
+    pairs
 }
 
 fn default_parser() -> String {
@@ -178,11 +227,11 @@ impl Sidecar {
                 )
             }
         };
-        if req.protocol_version != PROTOCOL_VERSION {
+        if !SUPPORTED_PROTOCOL_VERSIONS.contains(&req.protocol_version) {
             return err_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "UNSUPPORTED_VERSION",
-                &format!("仅支持 protocolVersion={PROTOCOL_VERSION}"),
+                &format!("仅支持 protocolVersion={SUPPORTED_PROTOCOL_VERSIONS:?}"),
             );
         }
         if req.run_id.is_empty() || req.attempt_id.is_empty() || req.session_id.is_empty() {
@@ -381,6 +430,8 @@ impl Sidecar {
             .kill_on_drop(true);
         // 隔离工作目录
         let _ = cmd.current_dir(&handle.work_dir);
+        // 模型配置：平台下发的接入点与短期令牌，按引擎配置注入环境变量
+        apply_model_env(&mut cmd, engine_cfg, &handle.runtime);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -839,7 +890,7 @@ async fn get_capabilities(State(sc): State<Shared>) -> Response {
         .collect();
     let limits = (*sc.limits.read().await).clone();
     ok_json(Capabilities {
-        protocol_versions: vec![PROTOCOL_VERSION],
+        protocol_versions: SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
         engines,
         schema_keywords: vec![
             "type".to_string(),
@@ -958,4 +1009,127 @@ pub fn router(state: Shared) -> Router {
 /// 便于测试与外部引用：生成一个新的 run 标识。
 pub fn new_run_id() -> String {
     ids::run_id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_with(
+        model_id: Option<&str>,
+        base_url: Option<&str>,
+        token: Option<&str>,
+    ) -> Runtime {
+        Runtime {
+            engine: "pi".to_string(),
+            engine_version: None,
+            model_id: model_id.map(str::to_string),
+            base_url: base_url.map(str::to_string),
+            model_token: token.map(str::to_string),
+            budget_seconds: Some(30),
+            deadline_at: Some("2026-12-13T00:00:00Z".to_string()),
+            heartbeat_interval_seconds: Some(5),
+            max_tokens: Some(1024),
+            max_cost: None,
+        }
+    }
+
+    fn engine_with_model_env() -> EngineConfig {
+        EngineConfig {
+            command: vec!["pi".to_string()],
+            parser: "pi".to_string(),
+            model_env: Some(ModelEnv {
+                model: Some("PI_MODEL".to_string()),
+                base_url: Some("PI_BASE_URL".to_string()),
+                token: Some("PI_API_KEY".to_string()),
+            }),
+        }
+    }
+
+    #[test]
+    fn 模型配置按引擎声明注入环境变量() {
+        let cfg = engine_with_model_env();
+        let runtime = runtime_with(
+            Some("gpt-4o-mini"),
+            Some("https://gw.example/v1"),
+            Some("tok-123"),
+        );
+        let pairs = model_env_pairs(&cfg, &runtime);
+        assert_eq!(
+            pairs,
+            vec![
+                ("PI_MODEL".to_string(), "gpt-4o-mini".to_string()),
+                (
+                    "PI_BASE_URL".to_string(),
+                    "https://gw.example/v1".to_string()
+                ),
+                ("PI_API_KEY".to_string(), "tok-123".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn 平台没下发的字段不注入() {
+        let cfg = engine_with_model_env();
+        let runtime = runtime_with(Some("gpt-4o-mini"), None, None);
+        let pairs = model_env_pairs(&cfg, &runtime);
+        assert_eq!(
+            pairs,
+            vec![("PI_MODEL".to_string(), "gpt-4o-mini".to_string())]
+        );
+    }
+
+    #[test]
+    fn 引擎没配映射就沿用它自己的模型配置() {
+        let cfg = EngineConfig {
+            command: vec!["pi".to_string()],
+            parser: "pi".to_string(),
+            model_env: None,
+        };
+        let runtime = runtime_with(
+            Some("gpt-4o-mini"),
+            Some("https://gw.example/v1"),
+            Some("tok"),
+        );
+        assert!(model_env_pairs(&cfg, &runtime).is_empty());
+    }
+
+    #[test]
+    fn 同时受理_v1_与_v2() {
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&1));
+        assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&PROTOCOL_VERSION));
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert!(!SUPPORTED_PROTOCOL_VERSIONS.contains(&99));
+    }
+
+    #[tokio::test]
+    async fn 注入的环境变量真的进了子进程() {
+        let cfg = engine_with_model_env();
+        let runtime = runtime_with(
+            Some("gpt-4o-mini"),
+            Some("https://gw.example/v1"),
+            Some("tok-123"),
+        );
+        let mut cmd = if cfg!(unix) {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo $PI_MODEL $PI_BASE_URL $PI_API_KEY"]);
+            c
+        } else {
+            let mut c = Command::new("cmd");
+            // 用空格分隔——「|」在 cmd 里是管道符。
+            c.args(["/C", "echo %PI_MODEL% %PI_BASE_URL% %PI_API_KEY%"]);
+            c
+        };
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        apply_model_env(&mut cmd, &cfg, &runtime);
+
+        let output = cmd.output().await.expect("子进程应当跑起来");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("gpt-4o-mini"), "模型没进环境：{text}");
+        assert!(
+            text.contains("https://gw.example/v1"),
+            "接入点没进环境：{text}"
+        );
+        assert!(text.contains("tok-123"), "令牌没进环境：{text}");
+    }
 }

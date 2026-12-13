@@ -2,6 +2,32 @@
 
 本文件记录**契约正文的破坏性变更**。新增可选字段与新增枚举值不记在此（见 `spec/events.md` §9 变更约定）。
 
+## v2 — 2026-12-13
+
+`protocolVersion = 2`。**模型接入点与凭据归平台管**：平台下发 `runtime.baseUrl` 与
+短期 `runtime.modelToken`，sidecar 按引擎配置注入给引擎进程——外部 agent 用平台的
+接入点与凭据跑这一步，而不是自带模型配置。
+
+### 破坏性变更
+
+1. **`runtime.modelToken` 的语义变更**：v1 写的是「不得回传给 agent」，v2 改为
+   「可以按引擎配置注入给**引擎进程的环境变量**」。其余约束不变：只在内存持有、
+   不得落盘、不得进日志、不得出现在回调负载里。
+   —— 令牌由平台签发并绑定 runId/attemptId/modelId/baseUrl 与有效期，
+   平台侧凭据（厂商 key）**不下发**给 sidecar。
+
+### 新增字段（可选）
+
+2. **`runtime.baseUrl`**：模型接入点（OpenAI 兼容基址）。平台下发，sidecar 不得
+   自行选择或改写。
+
+### 兼容性
+
+- sidecar 同时受理 v1 与 v2（`/v1/capabilities` 的 `protocolVersions` 广告两者）：
+  旧平台不发那两个字段，行为与从前一致。
+- **平台侧必须先协商再发新字段**：v1 的 schema 对 `runtime` 是
+  `additionalProperties: false`，严格校验的实现会拒 `baseUrl`。
+
 ## v1 — 2026-12-11
 
 首个版本。`protocolVersion = 1`。

@@ -235,7 +235,7 @@ class PlatformStub:
             return receipt
 
     def _make_receipt(self, kind: str, callback_id: str, msg: dict) -> dict:
-        base = {"protocolVersion": 1, "callbackId": callback_id}
+        base = {"protocolVersion": 2, "callbackId": callback_id}
         if kind == "tool_call":
             return {**base, "result": self.tool_result}
         if kind == "step_completed":
@@ -329,7 +329,7 @@ class ContractClient:
         attempt_id: str,
         session_id: str,
         engine: str = "fake",
-        protocol_version: int = 1,
+        protocol_version: int = 2,
         step: dict | None = None,
         runtime: dict | None = None,
         trace_id: str | None = None,

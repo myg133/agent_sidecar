@@ -40,7 +40,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+#: 本桩受理的协议版本。v2 引入 runtime.baseUrl 与「令牌可注入引擎进程」的语义；
+#: v1 仍受理（旧平台不发那两个字段，行为与从前一致）。
+SUPPORTED_PROTOCOL_VERSIONS = (1, PROTOCOL_VERSION)
 
 
 def now_iso() -> str:
@@ -274,8 +277,8 @@ class Sidecar:
 
     # ── 受理 ──
     def dispatch(self, body: dict) -> tuple[int, dict]:
-        if body.get("protocolVersion") != PROTOCOL_VERSION:
-            return 422, err("UNSUPPORTED_VERSION", f"仅支持 protocolVersion={PROTOCOL_VERSION}")
+        if body.get("protocolVersion") not in SUPPORTED_PROTOCOL_VERSIONS:
+            return 422, err("UNSUPPORTED_VERSION", f"仅支持 protocolVersion={SUPPORTED_PROTOCOL_VERSIONS}")
         attempt_id = body.get("attemptId")
         if not attempt_id or not body.get("runId") or not body.get("sessionId"):
             return 422, err("INVALID_PAYLOAD", "缺少 runId / attemptId / sessionId")
@@ -579,7 +582,7 @@ class Sidecar:
 
     def capabilities(self) -> dict:
         return {
-            "protocolVersions": [PROTOCOL_VERSION],
+            "protocolVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
             "engines": [
                 {"name": name, "parser": cfg.get("parser", "pi"), "available": True}
                 for name, cfg in self.engines.items()
@@ -662,7 +665,7 @@ class _Handler(BaseHTTPRequestHandler):
                 run.cancel_requested = True
                 sc._kill(run)
                 sc._settle(run, "cancelled", None)
-                self._send(202, {"protocolVersion": 1, "runId": run.run_id, "attemptId": run.attempt_id, "status": "accepted"})
+                self._send(202, {"protocolVersion": PROTOCOL_VERSION, "runId": run.run_id, "attemptId": run.attempt_id, "status": "accepted"})
         elif parts[:3] == ["v1", "admin", "runs"] and len(parts) == 3:
             self._send(200, {"items": [
                 {"runId": r.run_id, "attemptId": r.attempt_id, "sessionId": r.session_id, "status": r.status}

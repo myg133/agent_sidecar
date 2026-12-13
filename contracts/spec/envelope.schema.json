@@ -12,7 +12,7 @@
   "properties": {
     "protocolVersion": {
       "type": "integer",
-      "const": 1,
+      "const": 2,
       "description": "信封结构版本。sidecar 不支持时返回 422 UNSUPPORTED_VERSION；无状态多副本下每次派发都必须带（§3.20）。"
     },
     "kind": {
@@ -93,10 +93,15 @@
           "type": "string",
           "maxLength": 80
         },
+        "baseUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "模型接入点（OpenAI 兼容基址）。平台下发——接入点归平台管，sidecar 不得自行选择或改写。与 modelToken 配套使用：凭据由平台签发、只经令牌传递。"
+        },
         "modelToken": {
           "type": "string",
           "maxLength": 512,
-          "description": "平台签发的短期模型令牌（绑定 runId/attemptId/modelId 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得回传给 agent。"
+          "description": "平台签发的短期模型令牌（绑定 runId/attemptId/modelId/baseUrl 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得出现在回调负载里；可以按引擎配置注入给**引擎进程的环境变量**（让外部 agent 用平台的接入点与凭据跑这一步）。"
         },
         "budgetSeconds": {
           "type": "integer",

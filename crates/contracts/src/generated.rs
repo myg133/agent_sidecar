@@ -116,7 +116,10 @@ pub struct Runtime {
     pub engine_version: Option<String>,
     #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    /// 平台签发的短期模型令牌（绑定 runId/attemptId/modelId 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得回传给 agent。
+    /// 模型接入点（OpenAI 兼容基址）。平台下发——接入点归平台管，sidecar 不得自行选择或改写。与 modelToken 配套使用：凭据由平台签发、只经令牌传递。
+    #[serde(rename = "baseUrl", default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// 平台签发的短期模型令牌（绑定 runId/attemptId/modelId/baseUrl 与有效期）。sidecar 只在内存持有：不得落盘、不得进日志、不得出现在回调负载里；可以按引擎配置注入给**引擎进程的环境变量**（让外部 agent 用平台的接入点与凭据跑这一步）。
     #[serde(
         rename = "modelToken",
         default,
@@ -1073,7 +1076,7 @@ pub struct ToolCatalog {
 }
 
 /// 由 schema 的 `const` 生成。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 由 schema 的 `const` 生成。
 pub const TURN_EVENT_KIND: &str = "turn";

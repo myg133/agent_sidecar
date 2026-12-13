@@ -62,6 +62,29 @@ target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-ro
 }
 ```
 
+**模型配置（v2 起）**——平台下发 `runtime.baseUrl` 与短期 `runtime.modelToken`，
+sidecar 按下面的映射注入给**引擎进程的环境变量**（令牌只在子进程内存里）：
+
+```json
+{
+  "engines": {
+    "pi": {
+      "command": ["pi", "--print", "--mode", "json"],
+      "parser": "pi",
+      "model_env": {
+        "model": "PI_MODEL",
+        "base_url": "PI_BASE_URL",
+        "token": "PI_API_KEY"
+      }
+    }
+  }
+}
+```
+
+不配 `model_env` → 引擎用自己那份模型配置（v1 行为）。变量名由部署方定——
+pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短期令牌，令牌由平台
+自管的模型网关验签（见契约 CHANGELOG v2）。
+
 ---
 
 ## 协议（L1）

@@ -48,8 +48,8 @@ def build() -> dict:
         files[rel] = sha256(p)
     return {
         "contract": "agent-sidecar-l1",
-        "version": "v1",
-        "protocolVersion": 1,
+        "version": "v2",
+        "protocolVersion": 2,
         "note": [
             "下游项目 pin 本契约时存本文件到自己的 contracts.lock，并比对 sha256。",
             "本文件只记录元数据与哈希，不含契约正文（正文随版本演进，避免本地副本过期误导）。",

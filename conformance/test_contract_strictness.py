@@ -23,7 +23,7 @@ import pytest
 from harness import assert_event, validator
 
 GOOD_SETTLED = {
-    "protocolVersion": 1,
+    "protocolVersion": 2,
     "kind": "settled",
     "runId": "run_1",
     "attemptId": "att_1",
@@ -35,7 +35,7 @@ GOOD_SETTLED = {
 }
 
 GOOD_TOOL_CALL = {
-    "protocolVersion": 1,
+    "protocolVersion": 2,
     "kind": "tool_call",
     "runId": "run_1",
     "attemptId": "att_1",
@@ -71,7 +71,7 @@ def test_positive_cases_pass():
         (_mutate(GOOD_SETTLED, callbackId=123), "callbackId 类型错误"),
         (_mutate(GOOD_SETTLED, runtimeStatus="unknown"), "runtimeStatus 枚举外"),
         (_mutate(GOOD_SETTLED, kind="bogus"), "kind 枚举外"),
-        (_mutate(GOOD_SETTLED, protocolVersion=2), "protocolVersion 不匹配"),
+        (_mutate(GOOD_SETTLED, protocolVersion=99), "protocolVersion 不匹配"),
         (_mutate(GOOD_SETTLED, extraField="x"), "未声明的额外字段"),
         (_mutate(GOOD_SETTLED, runtimeStatus=None), "必填字段为 null"),
         (_mutate(GOOD_SETTLED, attemptId=None), "必填字段缺失（值为 null）"),
@@ -106,12 +106,12 @@ def test_tool_call_missing_required_args_is_rejected():
 
 def test_heartbeat_receipt_shape():
     """心跳回执：command 只能是 continue / stop；leaseUntil 必须是合法时间串。"""
-    ok = {"protocolVersion": 1, "command": "continue", "leaseUntil": "2026-12-11T13:00:00Z"}
+    ok = {"protocolVersion": 2, "command": "continue", "leaseUntil": "2026-12-11T13:00:00Z"}
     validator().validate(ok, "events.schema.json#/$defs/HeartbeatReceipt")
     for bad in (
-        {"protocolVersion": 1, "command": "maybe"},
-        {"protocolVersion": 1, "command": "continue", "leaseUntil": "not-a-time"},
-        {"protocolVersion": 1},
+        {"protocolVersion": 2, "command": "maybe"},
+        {"protocolVersion": 2, "command": "continue", "leaseUntil": "not-a-time"},
+        {"protocolVersion": 2},
     ):
         with pytest.raises(AssertionError):
             validator().validate(bad, "events.schema.json#/$defs/HeartbeatReceipt")

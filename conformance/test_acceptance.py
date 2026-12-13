@@ -14,7 +14,7 @@ def test_dispatch_accepted(client):
     resp = client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}")
     assert resp.status_code == 202, resp.text
     receipt = resp.json()
-    assert receipt["protocolVersion"] == 1
+    assert receipt["protocolVersion"] == 2
     assert receipt["runId"] == run_id
     assert receipt["attemptId"] == f"att_{run_id}"
     assert receipt["status"] == "accepted"
@@ -51,7 +51,7 @@ def test_unsupported_version_rejected(client):
 
 def test_invalid_payload_rejected(client):
     """缺 step → 422 INVALID_PAYLOAD。"""
-    resp = client.dispatch_run({"protocolVersion": 1, "runId": "r1", "attemptId": "a1", "sessionId": "s1"})
+    resp = client.dispatch_run({"protocolVersion": 2, "runId": "r1", "attemptId": "a1", "sessionId": "s1"})
     assert resp.status_code == 422, resp.text
     assert resp.json()["error"]["code"] == "INVALID_PAYLOAD"
 
@@ -61,6 +61,8 @@ def test_capabilities_self_describe(client):
     resp = client.capabilities()
     assert resp.status_code == 200, resp.text
     caps = resp.json()
+    # v2（当前）与 v1（旧平台）都要受理——灰度期间两边可能并存
+    assert 2 in caps["protocolVersions"]
     assert 1 in caps["protocolVersions"]
     assert any(e["name"] == "fake" for e in caps["engines"])
     # schema 子集白名单必须被声明，平台据此在发布期拒绝越界 schema
