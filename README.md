@@ -102,11 +102,26 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
 - **回调重试**：5xx / 429 / 网络错误用**同一请求体与同一 `callbackId`** 有界退避重试
   （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
+- **目录布局**（`--work-root <dir>`，三块分离）：
+  ```
+  <work_root>/
+    sessions/<sessionId>/     # 会话目录：跨 run 复用（续跑依赖；需共享 POSIX 存储）
+    runs/<runId>/
+      code/                   # 引擎 cwd（代码 / 临时文件）
+      artifacts/              # 产物目录
+      run.json                # 存活记录（崩溃后孤儿回收）
+    .session_locks/           # 跨副本会话锁（OS 文件锁，进程退出自动释放）
+  ```
+  引擎通过环境变量拿到三块目录：`AGENT_SIDECAR_CODE_DIR` / `AGENT_SIDECAR_ARTIFACT_DIR` /
+  `AGENT_SIDECAR_SESSION_DIR`（cwd 指向 `code/`）；会话 id 与 run id 进目录名前会做安全编码防路径穿越。
+- **跨副本会话锁**：同一 `sessionId` 同时只允许一个活跃 attempt（共享 `work_root` 上的
+  `flock`/`LockFileEx`，`.session_locks/`）；冲突返回 `409 STALE_SESSION`；终态/`suspend`/取消
+  先释放锁再发 `settled`，进程崩溃时锁随 fd 关闭自动释放。
 - **用量与清理**：
   - 引擎 JSONL 里的 `usage`（codex `turn.completed.usage`、pi `message_end.usage` 等）会被抽取：
     `step_completed.usage`（本步）、`settled.usage` 与 `GET /v1/runs/{id}.usage`（attempt 级累计）；
-  - `--gc-older-than-hours <h>`（默认关闭）：启动时清理超过阈值且无 `run.json` 的工作目录，
-    避免 `work_root/{runId}` 目录无限堆积（不误删带存活记录的目录）；
+  - `--gc-older-than-hours <h>`（默认关闭）：启动时清理超过阈值且无 `run.json` 的
+    `runs/<runId>/` 目录，避免 run 目录无限堆积（不误删带存活记录的目录；`sessions/` 不动）；
   - 孤儿回收带 **PID 复用防护**：Linux 下记录并用 `/proc/<pid>/stat` 的 starttime 校验，
     标记不匹配说明 PID 已被复用，不再误杀无关进程。
 - **可观测性**：
@@ -178,7 +193,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 72/72、Python 参考实现 72/72。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 75/75、Python 参考实现 75/75。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -190,10 +205,10 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://`（私有 CA 用 `platform.callback_ca_cert`）；CI conformance 以 `--features tls` 构建并跑 HTTPS 用例 |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
 | 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
-| 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
+| 跨副本会话锁 | **已实现**——共享 `work_root` 上的 OS 文件锁（`.session_locks/`），冲突 409 `STALE_SESSION`；`STALE_SESSION` 语义见契约 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
-| agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
+| agent 会话目录 | `sessions/<sessionId>/`，需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——生成物要过 rustfmt，版本漂移会让 `gen-rust.py --check` 误报漂移 |
 

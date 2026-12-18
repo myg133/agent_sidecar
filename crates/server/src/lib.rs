@@ -11,7 +11,7 @@
 //! | `GET  /v1/capabilities` | 平台 → sidecar：能力自描述 |
 //! | `/v1/admin/*` | 运维面（不对外承诺版本） |
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use std::time::Duration;
 use agent_sidecar_contracts::*;
 use agent_sidecar_core::platform_client::{HttpResponse, PlatformClient};
 use agent_sidecar_core::{ids, time, EventFactory};
-use agent_sidecar_lifecycle::{process_start_marker, RunRecord, WorkRoot};
+use agent_sidecar_lifecycle::{process_start_marker, RunDirs, RunRecord, SessionLock, WorkRoot};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -209,7 +209,12 @@ pub struct RunHandle {
     pub agent_session_id: RwLock<Option<String>>,
     pub pid: AtomicU32,
     pub child: Mutex<Option<Child>>,
-    pub work_dir: PathBuf,
+    /// 三块分离的目录：runs/<runId>/{code,artifacts} + run.json 所在 run 根
+    pub dirs: RunDirs,
+    /// sessions/<sessionId>（跨 run 复用的会话目录）
+    pub session_dir: PathBuf,
+    /// 持有的跨副本会话锁（settle 时先于 settled 释放）
+    pub session_lock: Mutex<Option<SessionLock>>,
     pub replies: Mutex<HashMap<String, Value>>,
     /// attempt 级累计用量（跨步骤累加；来自引擎 JSONL 的 usage）。
     pub usage: Mutex<Option<Usage>>,
@@ -270,6 +275,8 @@ pub struct Sidecar {
     /// 当前活跃 run 的准入计数（total / per-engine）；用于真正执行 limits。
     pub admission: Mutex<Admission>,
     pub work_root: WorkRoot,
+    /// 本进程内已持有的会话（与文件锁配合：防止同进程重复持有/便于错误提示）。
+    pub session_guard: Mutex<HashSet<String>>,
     /// 轻量进程内计数（`/metrics` 出口；不承诺跨重启持久化）。
     pub metrics: Metrics,
 }
@@ -411,6 +418,7 @@ impl Sidecar {
             limits: RwLock::new(Limits::default()),
             admission: Mutex::new(Admission::default()),
             work_root,
+            session_guard: Mutex::new(HashSet::new()),
             metrics: Metrics::default(),
         })
     }
@@ -443,6 +451,27 @@ impl Sidecar {
             warn!(kind, "callback delivery failed");
         }
         resp
+    }
+
+    /// 回滚准入名额与受理占位（失败路径共用）。
+    async fn rollback_admission(&self, engine: &str) {
+        self.admission.lock().await.release(engine);
+    }
+
+    async fn rollback_accepted(&self, attempt_id: &str, fingerprint: &str) {
+        let mut map = self.accepted.lock().await;
+        if map
+            .get(attempt_id)
+            .map(|(_, fp)| fp.as_str() == fingerprint)
+            .unwrap_or(false)
+        {
+            map.remove(attempt_id);
+        }
+    }
+
+    async fn rollback_session_failure(&self, engine: &str, attempt_id: &str, fingerprint: &str) {
+        self.rollback_admission(engine).await;
+        self.rollback_accepted(attempt_id, fingerprint).await;
     }
 
     /// 受理。
@@ -576,16 +605,7 @@ impl Sidecar {
             if !admission.admit(&req.runtime.engine, &limits_snapshot) {
                 drop(admission);
                 // 受理失败路径必须回滚占位，否则同一 attemptId 被永久卡住。
-                {
-                    let mut map = self.accepted.lock().await;
-                    if map
-                        .get(&req.attempt_id)
-                        .map(|(_, fp)| fp.as_str() == fingerprint.as_str())
-                        .unwrap_or(false)
-                    {
-                        map.remove(&req.attempt_id);
-                    }
-                }
+                self.rollback_accepted(&req.attempt_id, &fingerprint).await;
                 let mut resp = err_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "TOO_MANY_RUNS",
@@ -600,24 +620,71 @@ impl Sidecar {
             }
         }
 
-        // 工作目录在准入通过后才创建（429 拒绝的请求不应该留下目录）。
-        let work_dir = match self.work_root.prepare(&req.run_id) {
+        // 跨副本会话锁：同一 sessionId 同时只允许一个活跃 attempt（STALE_SESSION）。
+        // 锁文件在共享 work_root 的 .session_locks/ 下；进程崩溃时由 OS 自动释放。
+        let session_lock = {
+            let mut guard = self.session_guard.lock().await;
+            if guard.contains(&req.session_id) {
+                drop(guard);
+                self.rollback_session_failure(&req.runtime.engine, &req.attempt_id, &fingerprint)
+                    .await;
+                return err_response(StatusCode::CONFLICT, "STALE_SESSION", "会话锁被他人持有");
+            }
+            match self.work_root.acquire_session_lock(&req.session_id) {
+                Ok(Some(lock)) => {
+                    guard.insert(req.session_id.clone());
+                    drop(guard);
+                    lock
+                }
+                Ok(None) => {
+                    drop(guard);
+                    self.rollback_session_failure(
+                        &req.runtime.engine,
+                        &req.attempt_id,
+                        &fingerprint,
+                    )
+                    .await;
+                    return err_response(StatusCode::CONFLICT, "STALE_SESSION", "会话锁被他人持有");
+                }
+                Err(e) => {
+                    drop(guard);
+                    self.rollback_session_failure(
+                        &req.runtime.engine,
+                        &req.attempt_id,
+                        &fingerprint,
+                    )
+                    .await;
+                    return err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "SESSION_LOCK_FAILED",
+                        &e.to_string(),
+                    );
+                }
+            }
+        };
+
+        // 目录三块分离（准入与锁都拿到后才建）：sessions/<sessionId>、runs/<runId>/{code,artifacts}
+        let session_dir = match self.work_root.ensure_session_dir(&req.session_id) {
             Ok(d) => d,
             Err(e) => {
-                {
-                    let mut admission = self.admission.lock().await;
-                    admission.release(&req.runtime.engine);
-                }
-                {
-                    let mut map = self.accepted.lock().await;
-                    if map
-                        .get(&req.attempt_id)
-                        .map(|(_, fp)| fp.as_str() == fingerprint.as_str())
-                        .unwrap_or(false)
-                    {
-                        map.remove(&req.attempt_id);
-                    }
-                }
+                drop(session_lock);
+                self.session_guard.lock().await.remove(&req.session_id);
+                self.rollback_session_failure(&req.runtime.engine, &req.attempt_id, &fingerprint)
+                    .await;
+                return err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SESSION_DIR_FAILED",
+                    &e.to_string(),
+                );
+            }
+        };
+        let dirs = match self.work_root.prepare(&req.run_id) {
+            Ok(d) => d,
+            Err(e) => {
+                drop(session_lock);
+                self.session_guard.lock().await.remove(&req.session_id);
+                self.rollback_session_failure(&req.runtime.engine, &req.attempt_id, &fingerprint)
+                    .await;
                 return err_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "WORKDIR_FAILED",
@@ -651,7 +718,9 @@ impl Sidecar {
             agent_session_id: RwLock::new(None),
             pid: AtomicU32::new(0),
             child: Mutex::new(None),
-            work_dir,
+            dirs,
+            session_dir,
+            session_lock: Mutex::new(Some(session_lock)),
             replies: Mutex::new(HashMap::new()),
             usage: Mutex::new(None),
             admission_released: AtomicBool::new(false),
@@ -802,8 +871,11 @@ impl Sidecar {
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // 隔离工作目录
-        let _ = cmd.current_dir(&handle.work_dir);
+        // 隔离工作目录：引擎 cwd 指向 code/，与会话目录/产物目录分离
+        let _ = cmd.current_dir(&handle.dirs.code_dir);
+        cmd.env("AGENT_SIDECAR_CODE_DIR", &handle.dirs.code_dir);
+        cmd.env("AGENT_SIDECAR_ARTIFACT_DIR", &handle.dirs.artifact_dir);
+        cmd.env("AGENT_SIDECAR_SESSION_DIR", &handle.session_dir);
         // 模型配置：平台下发的接入点与短期令牌，按引擎配置注入环境变量
         apply_model_env(&mut cmd, engine_cfg, &handle.runtime);
         // 引擎可通过环境变量读取当前步骤上下文（不写日志；不包含内部令牌）。
@@ -833,7 +905,7 @@ impl Sidecar {
         }
         // 存活记录：崩溃后靠它回收孤儿
         let _ = self.work_root.write_record(
-            &handle.work_dir,
+            &handle.dirs.run_dir,
             &RunRecord {
                 pid,
                 run_id: handle.run_id.clone(),
@@ -1060,7 +1132,7 @@ impl Sidecar {
                 None => None,
             }
         };
-        self.work_root.clear_record(&handle.work_dir);
+        self.work_root.clear_record(&handle.dirs.run_dir);
 
         if handle.cancel.load(Ordering::SeqCst) {
             return StepOutcome::Cancelled;
@@ -1206,6 +1278,9 @@ impl Sidecar {
             return;
         }
         *handle.status.write().await = runtime_status.to_string();
+        // 契约：引擎进程与会话锁清理**完成后**才发 settled（此处先释放会话锁）。
+        let _ = handle.session_lock.lock().await.take();
+        self.session_guard.lock().await.remove(&handle.session_id);
         match runtime_status {
             "completed" => self
                 .metrics
@@ -1268,7 +1343,7 @@ impl Sidecar {
             }
             *slot = None;
         }
-        self.work_root.clear_record(&handle.work_dir);
+        self.work_root.clear_record(&handle.dirs.run_dir);
     }
 
     /// 退出时杀光所有 run（不变式：先于 HTTP 关闭）。

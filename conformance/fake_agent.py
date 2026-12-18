@@ -74,6 +74,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--tool-loop", action="store_true", help="发工具调用后等 sidecar 从 stdin 回注 tool_result 再继续")
     ap.add_argument("--tool-args", default=None, help="工具入参（JSON 字符串），用于越界边界用例")
     ap.add_argument("--no-complete", action="store_true", help="不交付结构化结果")
+    ap.add_argument("--dirs-probe", action="store_true", help="把 cwd 与三块目录环境变量写进最终输出")
     ap.add_argument("--deltas", type=int, default=3, help="增量条数")
     ap.add_argument("--text", default=None, help="最终文本（JSON 字符串）")
     args, _unknown = ap.parse_known_args(argv)
@@ -220,6 +221,19 @@ def main(argv: list[str]) -> int:
 
     sid = args.resume_from or str(uuid.uuid4())
     text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)
+    if args.dirs_probe:
+        text = json.dumps(
+            {
+                "summary": "已收到",
+                "dirs": {
+                    "cwd": os.getcwd(),
+                    "codeDir": os.environ.get("AGENT_SIDECAR_CODE_DIR"),
+                    "artifactDir": os.environ.get("AGENT_SIDECAR_ARTIFACT_DIR"),
+                    "sessionDir": os.environ.get("AGENT_SIDECAR_SESSION_DIR"),
+                },
+            },
+            ensure_ascii=False,
+        )
 
     def emit_start() -> None:
         if args.fmt == "pi":

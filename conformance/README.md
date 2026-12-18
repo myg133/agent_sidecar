@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 72/72、Python 72/72——同一套用例，两种实现，互为可平替。**
+**当前状态：Rust 75/75、Python 75/75——同一套用例，两种实现，互为可平替。**
 
 > `test_tls.py` 需要 `openssl` 且 Rust 二进制以 `--features tls` 构建（默认构建会自动 skip）。
 
@@ -91,6 +91,8 @@ python conformance/run.py --tb=long            # 完整 traceback
 | `test_lifecycle.py` | 五种模式各自收敛到正确终态；**孤儿进程必须被回收**（跨平台存活探测）；**SIGTERM 优雅退出**（杀光引擎并补发 `settled{cancelled}`）；**终态 RunView 状态**（succeeded/failed/cancelled/waiting）；**raw_text parser**（纯文本逐行、EOF 即结束、missing_output） |
 | `test_resume.py` | **引擎会话恢复**：平台下发 `runtime.agentSessionId` → sidecar 按 `resume_args` 注入引擎 → 引擎沿用同一会话 id；空 `agentSessionId` → 422 `INVALID_PAYLOAD` |
 | `test_tls.py` | **HTTPS 回调（私有 CA）**：测试桩起 TLS 服务 + 一次性 CA/服务器证书，sidecar 配 `platform.callback_ca_cert` 后全部事件经 TLS 送达；无 `openssl` 或 sidecar 未启用 `tls` feature 时自动 skip |
+| `test_session_lock.py` | **会话锁**：同实例 / 两个共享 work_root 的 sidecar 进程之间，同 session 第二活跃 attempt → 409 `STALE_SESSION`；取消/收敛后锁释放可再派 |
+| `test_workdirs.py` | **目录三块分离**：引擎 cwd=code 目录；`AGENT_SIDECAR_CODE_DIR`/`ARTIFACT_DIR`/`SESSION_DIR` 三者互不相同且真实存在；同会话跨 run 复用 session 目录，code/artifacts 按 run 隔离 |
 | `test_multistep.py` | **多步推进**：平台回 `next`（带新 StepSpec）→ 继续跑下一步 → `settled{completed}`；平台回 `next` 但**不带** step → **显式失败**（不谎报完成）；平台回 `retry` → 用同样的步骤重跑（新的 `stepRunId`）；下一步**必须换新 `stepRunId`**（复用旧 id → 显式失败）；换步骤后**工具边界跟着新步骤的声明走** |
 
 ### 覆盖边界（诚实说明）
@@ -99,7 +101,7 @@ python conformance/run.py --tb=long            # 完整 traceback
 |---|---|
 | `StepAction` 的 `next` / `retry` | **已覆盖**——带下一步定义就继续跑下一步（同一 session/attempt，新的 `stepRunId`）；**不带定义必须显式失败**，不谎报完成（见 `test_multistep.py`） |
 | 工具名是否在本步声明内、入参是否携带执行标识 | **运行时规则**，平台侧在派发/执行前比对 step 声明拦截；已用行为级用例覆盖（见 `test_streaming.py`） |
-| 跨副本互斥（会话锁）、revision 级续跑 | **后续里程碑**——需要多实例与共享 POSIX 存储（单实例的 `runtime.agentSessionId` + `resume_args` 引擎会话恢复已实现，见 `test_resume.py`） |
+| revision 级续跑 | **后续里程碑**——单实例的引擎会话恢复（`runtime.agentSessionId` + `resume_args`）与跨副本会话锁已实现（见 `test_resume.py` / `test_session_lock.py`）；按已接收 revision 恢复当前步仍待平台存储侧配合 |
 | `format` 的语义校验 | 依赖工具链是否装 `rfc3339-validator`；契约已用 `pattern` 兜底，可强制 |
 | 平台回调走 HTTPS | **后续里程碑**——Rust 侧手写 HTTP/1.1 客户端只做 `http://`；接 TLS 需换实现，接口不变 |
 

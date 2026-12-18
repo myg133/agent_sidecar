@@ -77,6 +77,8 @@ def sidecar(platform, tmp_path):
         def __init__(self) -> None:
             self.proc: subprocess.Popen | None = None
             self.base_url: str | None = None
+            # 同一测试里可能起多个 sidecar（如跨副本会话锁用例），全部登记以便收尾
+            self.procs: list[tuple[subprocess.Popen, str | None]] = []
 
         def start(
             self,
@@ -145,28 +147,30 @@ def sidecar(platform, tmp_path):
                 pytest.skip(f"被测 sidecar 未启用 tls feature（启动失败）: {err.strip()[:200]}")
             assert url, "sidecar 未在 20s 内报告监听地址"
             self.base_url = url
+            self.procs.append((self.proc, url))
             return ContractClient(url)
 
         def stop(self) -> None:
-            if not self.proc:
-                return
-            # 先用管理面优雅收掉还在跑的引擎，再结束 sidecar 本身
-            if self.base_url:
-                try:
-                    with httpx.Client(base_url=self.base_url, timeout=3) as c:
-                        runs = c.get("/v1/admin/runs")
-                        for item in runs.json().get("items", []):
-                            run_id = item.get("runId")
-                            if run_id:
-                                c.post(f"/v1/admin/runs/{run_id}/kill")
-                except Exception:
-                    pass
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except Exception:
-                    self.proc.kill()
+            for proc, base_url in self.procs:
+                # 先用管理面优雅收掉还在跑的引擎，再结束 sidecar 本身
+                if base_url:
+                    try:
+                        with httpx.Client(base_url=base_url, timeout=3) as c:
+                            runs = c.get("/v1/admin/runs")
+                            for item in runs.json().get("items", []):
+                                run_id = item.get("runId")
+                                if run_id:
+                                    c.post(f"/v1/admin/runs/{run_id}/kill")
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+            self.procs.clear()
+            self.proc = None
 
     launcher = Launcher()
     try:

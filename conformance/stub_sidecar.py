@@ -34,10 +34,12 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -277,6 +279,11 @@ class Run:
         self.replies: dict[str, dict] = {}
         self.last_activity = time.time()
         self.started_at = now_iso()
+        self.session_dir: str | None = None
+        self.run_dir: str | None = None
+        self.code_dir: str | None = None
+        self.artifact_dir: str | None = None
+        self.session_lock_fd: int | None = None
         self.last_callback_id: str | None = None
         self.usage: dict | None = None
 
@@ -302,9 +309,23 @@ class Run:
 # ── sidecar 主体 ─────────────────────────────────────────────────────────
 
 
+def _safe_name(value: str) -> str:
+    """与 Rust lifecycle::safe_name 同语义：字母数字/_/- 保留，其余按 %XX 编码（防路径穿越）。"""
+    out: list[str] = []
+    for b in value.encode("utf-8"):
+        if (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b in (0x5F, 0x2D):
+            out.append(chr(b))
+        else:
+            out.append(f"%{b:02X}")
+    return "".join(out) or "%00"
+
+
 class Sidecar:
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, work_root: str | None = None) -> None:
         self.config = config
+        self.work_root = Path(work_root) if work_root else Path(tempfile.gettempdir()) / "agent-sidecar-work-py"
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        self.session_locks: set[str] = set()
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
         self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
@@ -395,6 +416,40 @@ class Sidecar:
                     self.metrics["callbacks_failed"] += 1
             return reply
 
+    # ── 目录与会话锁 ──
+    def _session_dir(self, session_id: str) -> Path:
+        d = self.work_root / "sessions" / _safe_name(session_id)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _prepare_run_dirs(self, run_id: str) -> tuple[Path, Path, Path]:
+        run_dir = self.work_root / "runs" / _safe_name(run_id)
+        code = run_dir / "code"
+        artifacts = run_dir / "artifacts"
+        code.mkdir(parents=True, exist_ok=True)
+        artifacts.mkdir(parents=True, exist_ok=True)
+        return run_dir, code, artifacts
+
+    def _acquire_session_lock(self, session_id: str) -> int | None:
+        lock_dir = self.work_root / ".session_locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        path = lock_dir / f"{_safe_name(session_id)}.lock"
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            import fcntl
+        except ImportError:
+            return fd  # 非 POSIX：退化为仅进程内互斥
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
+    def _rollback_accepted(self, attempt_id: str) -> None:
+        self.accepted.pop(attempt_id, None)
+        self.attempt_bodies.pop(attempt_id, None)
+
     # ── 受理 ──
     def dispatch(self, body: dict) -> tuple[int, dict]:
         if body.get("protocolVersion") not in SUPPORTED_PROTOCOL_VERSIONS:
@@ -440,23 +495,57 @@ class Sidecar:
             self._kill(old)
             self._settle(old, "cancelled", None)
 
+        session_id = body["sessionId"]
+        # 跨副本会话锁：同一 sessionId 同时只允许一个活跃 attempt（STALE_SESSION）
+        with self.lock:
+            if session_id in self.session_locks:
+                conflict = True
+            else:
+                self.session_locks.add(session_id)
+                conflict = False
+        if conflict:
+            self._rollback_accepted(attempt_id)
+            return 409, err("STALE_SESSION", "会话锁被他人持有")
+        lock_fd = self._acquire_session_lock(session_id)
+        if lock_fd is None:
+            with self.lock:
+                self.session_locks.discard(session_id)
+            self._rollback_accepted(attempt_id)
+            return 409, err("STALE_SESSION", "会话锁被他人持有")
+
+        # 目录三块分离：sessions/<session>、runs/<runId>/{code,artifacts}
+        try:
+            session_dir = self._session_dir(session_id)
+            run_dir, code_dir, artifact_dir = self._prepare_run_dirs(body["runId"])
+        except Exception as exc:
+            with self.lock:
+                self.session_locks.discard(session_id)
+            os.close(lock_fd)
+            self._rollback_accepted(attempt_id)
+            return 500, err("WORKDIR_FAILED", str(exc))
+
         # 限额：total / per-engine 并发满 → 429 TOO_MANY_RUNS（可用 Retry-After 重试）
         with self.lock:
             active = [r for r in self.runs.values() if not r.finished]
             total = len(active)
             per_engine = sum(1 for r in active if r.engine_name == engine_name)
             if total >= self.limits["concurrencyTotal"] or per_engine >= self.limits["concurrencyPerEngine"]:
-                # 回滚占位，否则同一 attemptId 被永久卡住
-                self.accepted.pop(attempt_id, None)
-                self.attempt_bodies.pop(attempt_id, None)
+                self.session_locks.discard(session_id)
+                os.close(lock_fd)
+                self._rollback_accepted(attempt_id)
                 return 429, err(
                     "TOO_MANY_RUNS",
                     f"并发配额已满（total={self.limits['concurrencyTotal']}, per_engine={self.limits['concurrencyPerEngine']}）",
                 )
             run = Run(
-                body["runId"], attempt_id, body["sessionId"], body["step"], runtime,
+                body["runId"], attempt_id, session_id, body["step"], runtime,
                 trace_id=body.get("traceId"),
             )
+            run.session_dir = str(session_dir)
+            run.run_dir = str(run_dir)
+            run.code_dir = str(code_dir)
+            run.artifact_dir = str(artifact_dir)
+            run.session_lock_fd = lock_fd
             self.runs[body["runId"]] = run
 
         threading.Thread(target=self._drive, args=(run, engine_name), daemon=True).start()
@@ -536,6 +625,13 @@ class Sidecar:
         # 续跑：runtime.agentSessionId 存在时才追加 resume_args，并注入环境变量
         agent_sid = run.runtime.get("agentSessionId")
         env = os.environ.copy()
+        # 三块目录（与 Rust 实现一致的引擎环境变量）
+        if run.code_dir:
+            env["AGENT_SIDECAR_CODE_DIR"] = run.code_dir
+        if run.artifact_dir:
+            env["AGENT_SIDECAR_ARTIFACT_DIR"] = run.artifact_dir
+        if run.session_dir:
+            env["AGENT_SIDECAR_SESSION_DIR"] = run.session_dir
         if agent_sid:
             def _render(tpl: str) -> str:
                 return (
@@ -557,6 +653,7 @@ class Sidecar:
                 encoding="utf-8",
                 errors="replace",
                 env=env,
+                cwd=run.code_dir or None,
             )
         except Exception as exc:
             return {"kind": "fail", "error": err("ENGINE_SPAWN_FAILED", str(exc))}
@@ -736,6 +833,16 @@ class Sidecar:
                 return
             run.finished = True
             run.status = status
+            # 契约：引擎进程与会话锁清理完成后才发 settled
+            fd = run.session_lock_fd
+            run.session_lock_fd = None
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            with self.lock:
+                self.session_locks.discard(run.session_id)
             with self.stats_lock:
                 key = {
                     "completed": "settled_completed",
@@ -1018,7 +1125,7 @@ def main(argv: list[str]) -> int:
     with open(args.config, encoding="utf-8") as fh:
         config = json.load(fh)
 
-    sc = Sidecar(config)
+    sc = Sidecar(config, work_root=args.work_root)
     server = ThreadingHTTPServer((args.host, args.port), _Handler)
     server.sidecar = sc  # type: ignore[attr-defined]
     host, port = server.server_address[:2]
