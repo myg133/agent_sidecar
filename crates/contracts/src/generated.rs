@@ -115,6 +115,7 @@ pub struct Runtime {
         skip_serializing_if = "Option::is_none"
     )]
     pub engine_version: Option<String>,
+    /// 模型标识（企业集中管理时由平台运行时下发）；按引擎 model_source 模式决定是否注入引擎（env / argv 占位符）。
     #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     /// 模型接入点（OpenAI 兼容基址）。平台下发——接入点归平台管，sidecar 不得自行选择或改写。与 modelToken 配套使用：凭据由平台签发、只经令牌传递。
@@ -833,6 +834,15 @@ pub struct Capabilities {
     pub limits: Option<Limits>,
 }
 
+/// 模型配置来源模式：`engine` = 引擎自配（CLI 自带模型配置，sidecar 不注入）； `platform` = 平台运行时下发（按 `model_env` 或 `{{modelId}}`/`{{baseUrl}}` 注入 `runtime.modelId/baseUrl/modelToken`；令牌只进环境变量、不进 argv）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineCapabilityModelSource {
+    #[serde(rename = "engine")]
+    Engine,
+    #[serde(rename = "platform")]
+    Platform,
+}
+
 /// 引擎能力：sidecar 自描述的可用引擎条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineCapability {
@@ -852,6 +862,13 @@ pub struct EngineCapability {
         skip_serializing_if = "Option::is_none"
     )]
     pub supports_resume: Option<bool>,
+    /// 模型配置来源模式：`engine` = 引擎自配（CLI 自带模型配置，sidecar 不注入）； `platform` = 平台运行时下发（按 `model_env` 或 `{{modelId}}`/`{{baseUrl}}` 注入 `runtime.modelId/baseUrl/modelToken`；令牌只进环境变量、不进 argv）。
+    #[serde(
+        rename = "modelSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model_source: Option<EngineCapabilityModelSource>,
 }
 
 /// 并发与超时限额。运维面可调，只影响后续 run。

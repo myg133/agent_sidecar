@@ -23,6 +23,9 @@
 3. **`runtime.agentSessionId`**：平台持久化的引擎会话绑定（续跑时下发）。sidecar 按
    引擎配置的 `resume_args` / 环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID` 注入引擎；
    首次执行不发。非破坏性可选字段，不改 `protocolVersion`。
+4. **`Capabilities.engines[].modelSource`**：该引擎的模型配置来源模式（`engine` = CLI 自配；
+   `platform` = 平台运行时下发，按 `model_env` / `{{modelId}}`/`{{baseUrl}}` 注入）。
+   可选能力自描述字段；缺省视为 `engine`（v1 行为），用于平台识别两种兼容模式。
 
 ### 兼容性
 

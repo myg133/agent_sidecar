@@ -61,6 +61,13 @@ pub struct EngineConfig {
     /// 不配 = 引擎用自己那份模型配置（与 v1 行为一致）。
     #[serde(default)]
     pub model_env: Option<ModelEnv>,
+    /// 模型配置来源模式（可选）：
+    /// - `engine`   = 引擎自配（企业外 / CLI 自带模型配置；sidecar 不注入 runtime 模型字段）
+    /// - `platform` = 平台运行时下发（企业集中管理；按 `model_env` / 模型占位符注入）
+    ///
+    /// 缺省按是否存在注入通道（`model_env` 或 `{{modelId}}`/`{{baseUrl}}` 占位符）自动推断。
+    #[serde(default)]
+    pub model_source: Option<ModelSource>,
     /// 当 command 的后续参数中不含 `{{instruction}}` 占位符时，是否把当前 StepSpec.instruction
     /// 追加为最后一个 argv。占位符支持 `{{instruction}}` / `{{input}}` / `{{stepRunId}}` / `{{sessionId}}`。
     #[serde(default)]
@@ -88,6 +95,52 @@ pub struct ModelEnv {
     pub token: Option<String>,
 }
 
+/// 模型配置来源模式（部署侧声明，两模式兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelSource {
+    /// 引擎自配（CLI 自带模型配置；平台下发的 runtime 模型字段被忽略）
+    Engine,
+    /// 平台运行时下发（企业集中管理；注入 runtime.modelId/baseUrl/modelToken）
+    Platform,
+}
+
+impl EngineConfig {
+    /// 是否在命令/续跑参数里使用了模型占位符（`{{modelId}}` / `{{baseUrl}}`）。
+    pub fn has_model_placeholders(&self) -> bool {
+        self.command
+            .iter()
+            .chain(self.resume_args.iter())
+            .any(|a| a.contains("{{modelId}}") || a.contains("{{baseUrl}}"))
+    }
+
+    /// 生效的模型来源模式：显式 `model_source` 优先；否则按注入通道自动推断。
+    pub fn effective_model_source(&self) -> ModelSource {
+        match self.model_source {
+            Some(m) => m,
+            None if self.model_env.is_some() || self.has_model_placeholders() => {
+                ModelSource::Platform
+            }
+            None => ModelSource::Engine,
+        }
+    }
+
+    /// 校验显式模式与注入通道不矛盾（启动期 fail-fast）。
+    pub fn validate_model_source(&self) -> Result<(), String> {
+        let source = self.effective_model_source();
+        let has_channel = self.model_env.is_some() || self.has_model_placeholders();
+        match (source, has_channel, self.model_source) {
+            (ModelSource::Platform, false, _) => Err(
+                "model_source=platform 需要配置 model_env 或 {{modelId}}/{{baseUrl}} 占位符".into(),
+            ),
+            (ModelSource::Engine, true, Some(_)) => {
+                Err("model_source=engine 与 model_env/模型占位符冲突".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// 本 sidecar 受理的协议版本。
 /// v2 引入 `runtime.baseUrl` 与「令牌可注入引擎进程」的语义；v1 仍受理
 /// （旧平台不发那两个字段，行为与从前一致）。
@@ -98,6 +151,10 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[1, PROTOCOL_VERSION];
 /// 令牌只进**子进程的环境**（内存），不落盘、不写日志、不进回调负载。
 /// 引擎没配 `model_env` → 外部 agent 用自己那份模型配置（与 v1 一致）。
 fn apply_model_env(cmd: &mut Command, engine_cfg: &EngineConfig, runtime: &Runtime) {
+    // 引擎自配模式：平台下发的模型字段一律不注入（v1 兼容行为）
+    if engine_cfg.effective_model_source() != ModelSource::Platform {
+        return;
+    }
     for (name, value) in model_env_pairs(engine_cfg, runtime) {
         cmd.env(name, value);
     }
@@ -133,18 +190,29 @@ fn engine_command_args(
     step: &StepSpec,
     session_id: &str,
     agent_session_id: Option<&str>,
+    model_id: Option<&str>,
+    base_url: Option<&str>,
 ) -> Vec<String> {
     let input = step
         .input
         .as_ref()
         .map(Value::to_string)
         .unwrap_or_default();
+    // 模型占位符只在 platform 模式渲染（engine 模式已校验不得出现占位符）；
+    // 注意：刻意**不提供** `{{modelToken}}` 占位符——令牌只允许进环境变量，不进 argv。
+    let (model_id, base_url) = if engine_cfg.effective_model_source() == ModelSource::Platform {
+        (model_id.unwrap_or(""), base_url.unwrap_or(""))
+    } else {
+        ("", "")
+    };
     let render = |arg: &str| -> String {
         arg.replace("{{instruction}}", &step.instruction)
             .replace("{{input}}", &input)
             .replace("{{stepRunId}}", &step.step_run_id)
             .replace("{{sessionId}}", session_id)
             .replace("{{agentSessionId}}", agent_session_id.unwrap_or(""))
+            .replace("{{modelId}}", model_id)
+            .replace("{{baseUrl}}", base_url)
     };
     let mut args: Vec<String> = engine_cfg
         .command
@@ -400,6 +468,10 @@ impl Sidecar {
     pub fn new(options: &SidecarOptions) -> Result<Self, String> {
         let raw = std::fs::read_to_string(&options.config_path).map_err(|e| e.to_string())?;
         let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        for (name, cfg) in &config.engines {
+            cfg.validate_model_source()
+                .map_err(|e| format!("引擎 {name} 模型配置非法: {e}"))?;
+        }
         let ca_cert_pem = match &config.platform.callback_ca_cert {
             Some(path) => {
                 Some(std::fs::read(path).map_err(|e| format!("读取 callback_ca_cert 失败: {e}"))?)
@@ -883,6 +955,8 @@ impl Sidecar {
             &step_snapshot,
             &handle.session_id,
             handle.runtime.agent_session_id.as_deref(),
+            handle.runtime.model_id.as_deref(),
+            handle.runtime.base_url.as_deref(),
         ));
         // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
@@ -1535,6 +1609,10 @@ async fn get_capabilities(State(sc): State<Shared>) -> Response {
             parser: Some(cfg.parser.clone()),
             available: true,
             supports_resume: Some(!cfg.resume_args.is_empty()),
+            model_source: Some(match cfg.effective_model_source() {
+                ModelSource::Engine => EngineCapabilityModelSource::Engine,
+                ModelSource::Platform => EngineCapabilityModelSource::Platform,
+            }),
         })
         .collect();
     let limits = (*sc.limits.read().await).clone();
@@ -1571,6 +1649,10 @@ async fn get_admin_engines(State(sc): State<Shared>) -> Response {
             parser: Some(cfg.parser.clone()),
             available: true,
             supports_resume: Some(!cfg.resume_args.is_empty()),
+            model_source: Some(match cfg.effective_model_source() {
+                ModelSource::Engine => EngineCapabilityModelSource::Engine,
+                ModelSource::Platform => EngineCapabilityModelSource::Platform,
+            }),
         })
         .collect();
     ok_json(json!({"items": engines}))
@@ -1789,6 +1871,7 @@ mod tests {
                 base_url: Some("PI_BASE_URL".to_string()),
                 token: Some("PI_API_KEY".to_string()),
             }),
+            model_source: None,
             instruction_arg: false,
             tool_bridge: None,
             resume_args: Vec::new(),
@@ -1834,6 +1917,7 @@ mod tests {
             command: vec!["pi".to_string()],
             parser: "pi".to_string(),
             model_env: None,
+            model_source: None,
             instruction_arg: false,
             tool_bridge: None,
             resume_args: Vec::new(),
@@ -1965,6 +2049,7 @@ mod instruction_arg_tests {
             command: command.iter().map(|s| s.to_string()).collect(),
             parser: "generic".into(),
             model_env: None,
+            model_source: None,
             instruction_arg,
             tool_bridge: None,
             resume_args: Vec::new(),
@@ -1984,7 +2069,7 @@ mod instruction_arg_tests {
             ],
             false,
         );
-        let args = engine_command_args(&cfg, &step(), "sess-1", None);
+        let args = engine_command_args(&cfg, &step(), "sess-1", None, None, None);
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "fix bug");
         assert_eq!(args[4], "sr1");
@@ -1998,9 +2083,18 @@ mod instruction_arg_tests {
             &step,
             "s",
             None,
+            None,
+            None,
         );
         assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
-        let legacy = engine_command_args(&engine(&["fake_agent"], false), &step, "s", None);
+        let legacy = engine_command_args(
+            &engine(&["fake_agent"], false),
+            &step,
+            "s",
+            None,
+            None,
+            None,
+        );
         assert!(legacy.is_empty());
     }
 
@@ -2008,7 +2102,7 @@ mod instruction_arg_tests {
     fn instruction_arg_does_not_duplicate_placeholder() {
         // 同时配占位符与 instruction_arg=true：占位符已传过 instruction，不得再追加一次
         let cfg = engine(&["pi", "-p", "{{instruction}}"], true);
-        let args = engine_command_args(&cfg, &step(), "s", None);
+        let args = engine_command_args(&cfg, &step(), "s", None, None, None);
         assert_eq!(args, vec!["-p".to_string(), "fix bug".to_string()]);
     }
 
@@ -2016,13 +2110,13 @@ mod instruction_arg_tests {
     fn resume_args_appended_only_with_agent_session_id() {
         let mut cfg = engine(&["pi", "--print"], false);
         cfg.resume_args = vec!["--session-id".into(), "{{agentSessionId}}".into()];
-        let first = engine_command_args(&cfg, &step(), "s", None);
+        let first = engine_command_args(&cfg, &step(), "s", None, None, None);
         assert_eq!(
             first,
             vec!["--print".to_string()],
             "首次执行不得追加 resume_args"
         );
-        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"));
+        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"), None, None);
         assert_eq!(
             resumed,
             vec![
@@ -2031,6 +2125,61 @@ mod instruction_arg_tests {
                 "as-1".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn model_source_mode_inference_and_validation() {
+        // 无注入通道 → engine 自配（v1 兼容）
+        assert_eq!(
+            engine(&["pi", "--print"], false).effective_model_source(),
+            ModelSource::Engine
+        );
+        // 配了 model_env 或模型占位符 → platform 平台下发
+        let mut with_env = engine(&["pi", "--print"], false);
+        with_env.model_env = Some(ModelEnv {
+            model: Some("M".into()),
+            base_url: None,
+            token: None,
+        });
+        assert_eq!(with_env.effective_model_source(), ModelSource::Platform);
+        assert!(with_env.validate_model_source().is_ok());
+        let with_ph = engine(&["pi", "--model", "{{modelId}}"], false);
+        assert_eq!(with_ph.effective_model_source(), ModelSource::Platform);
+
+        // 显式 platform 但无注入通道 → 启动期报错（fail-fast）
+        let mut bad = engine(&["pi"], false);
+        bad.model_source = Some(ModelSource::Platform);
+        assert!(bad.validate_model_source().is_err());
+        // 显式 engine 却配了 model_env → 冲突报错
+        let mut bad2 = with_env.clone();
+        bad2.model_source = Some(ModelSource::Engine);
+        assert!(bad2.validate_model_source().is_err());
+        // 显式 engine 且无通道 → 合法
+        let mut ok_engine = engine(&["pi"], false);
+        ok_engine.model_source = Some(ModelSource::Engine);
+        assert!(ok_engine.validate_model_source().is_ok());
+    }
+
+    #[test]
+    fn model_placeholders_render_only_in_platform_mode() {
+        let cfg = engine(
+            &["cli", "--model", "{{modelId}}", "--base-url", "{{baseUrl}}"],
+            false,
+        );
+        let args = engine_command_args(
+            &cfg,
+            &step(),
+            "s",
+            None,
+            Some("gpt-x"),
+            Some("https://gw.example/v1"),
+        );
+        assert_eq!(args[1], "gpt-x");
+        assert_eq!(args[3], "https://gw.example/v1");
+        // 平台字段缺失 → 渲染为空串（不残留占位符字面量）
+        let empty = engine_command_args(&cfg, &step(), "s", None, None, None);
+        assert_eq!(empty[1], "");
+        assert_eq!(empty[3], "");
     }
 
     #[test]

@@ -300,12 +300,37 @@ def _safe_name(value: str) -> str:
     return "".join(out) or "%00"
 
 
+def _has_model_placeholders(cfg: dict) -> bool:
+    args = list(cfg.get("command") or [])[1:] + list(cfg.get("resume_args") or [])
+    return any("{{modelId}}" in str(a) or "{{baseUrl}}" in str(a) for a in args)
+
+
+def _engine_model_source(cfg: dict) -> str:
+    """与 Rust EngineConfig::effective_model_source 同语义：显式优先，否则按注入通道推断。"""
+    explicit = cfg.get("model_source")
+    if explicit in ("engine", "platform"):
+        return explicit
+    if cfg.get("model_env") is not None or _has_model_placeholders(cfg):
+        return "platform"
+    return "engine"
+
+
 class Sidecar:
     def __init__(self, config: dict, work_root: str | None = None) -> None:
         self.config = config
         self.work_root = Path(work_root) if work_root else Path(tempfile.gettempdir()) / "agent-sidecar-work-py"
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.session_locks: set[str] = set()
+        # 模型来源模式校验（与 Rust 启动期 fail-fast 对齐）
+        for name, cfg in (config.get("engines") or {}).items():
+            if cfg.get("model_source") not in (None, "engine", "platform"):
+                raise ValueError(f"引擎 {name} model_source 非法: {cfg.get('model_source')}")
+            src = _engine_model_source(cfg)
+            has_channel = cfg.get("model_env") is not None or _has_model_placeholders(cfg)
+            if src == "platform" and not has_channel:
+                raise ValueError(f"引擎 {name} model_source=platform 需要 model_env 或模型占位符")
+            if cfg.get("model_source") == "engine" and has_channel:
+                raise ValueError(f"引擎 {name} model_source=engine 与 model_env/模型占位符冲突")
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
         self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
@@ -644,9 +669,26 @@ class Sidecar:
         parser = PARSERS[cfg.get("parser", "pi")]()
         cmd = list(cfg["command"])
         tool_bridge_stdin = cfg.get("tool_bridge") == "stdin"
+        # 模型配置两模式兼容：platform 模式才注入 runtime 模型字段（env + argv 占位符）；
+        # engine 模式一律忽略（v1 行为）。令牌只进环境变量，不提供 argv 占位符。
+        model_source = _engine_model_source(cfg)
+        model_id_val = str(run.runtime.get("modelId") or "") if model_source == "platform" else ""
+        base_url_val = str(run.runtime.get("baseUrl") or "") if model_source == "platform" else ""
+        if cmd and model_source == "platform":
+            cmd = [cmd[0]] + [
+                str(a).replace("{{modelId}}", model_id_val).replace("{{baseUrl}}", base_url_val)
+                for a in cmd[1:]
+            ]
         # 续跑：runtime.agentSessionId 存在时才追加 resume_args，并注入环境变量
         agent_sid = run.runtime.get("agentSessionId")
         env = os.environ.copy()
+        if model_source == "platform":
+            model_env = cfg.get("model_env") or {}
+            for key, field in (("model", "modelId"), ("base_url", "baseUrl"), ("token", "modelToken")):
+                var = model_env.get(key)
+                val = run.runtime.get(field)
+                if var and val is not None:
+                    env[str(var)] = str(val)
         # 三块目录（与 Rust 实现一致的引擎环境变量）
         if run.code_dir:
             env["AGENT_SIDECAR_CODE_DIR"] = run.code_dir
@@ -661,6 +703,8 @@ class Sidecar:
                     .replace("{{sessionId}}", run.session_id)
                     .replace("{{instruction}}", str((run.step or {}).get("instruction", "")))
                     .replace("{{stepRunId}}", str((run.step or {}).get("stepRunId", "")))
+                    .replace("{{modelId}}", model_id_val)
+                    .replace("{{baseUrl}}", base_url_val)
                 )
 
             cmd += [_render(t) for t in (cfg.get("resume_args") or [])]
@@ -952,6 +996,7 @@ class Sidecar:
                     "parser": cfg.get("parser", "pi"),
                     "available": True,
                     "supportsResume": bool(cfg.get("resume_args")),
+                    "modelSource": _engine_model_source(cfg),
                 }
                 for name, cfg in self.engines.items()
             ],
@@ -1062,7 +1107,8 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/admin/engines"):
             self._send(200, {"items": [
                 {"name": name, "parser": cfg.get("parser", "pi"), "available": True,
-                 "supportsResume": bool(cfg.get("resume_args"))}
+                 "supportsResume": bool(cfg.get("resume_args")),
+                 "modelSource": _engine_model_source(cfg)}
                 for name, cfg in sc.engines.items()
             ]})
         else:

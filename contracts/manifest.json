@@ -8,11 +8,11 @@
     "契约正文真值在 spec/ 下；改动正文必须 bump version 并写 CHANGELOG.md。"
   ],
   "files": {
-    "spec/envelope.schema.json": "ccedbe3f46fa8422b1e736c5862e17ddfd8343ef2db2193c040769723cdf4417",
+    "spec/envelope.schema.json": "80c27bce8cba1ccfadb4323ae5c8887a9f1b06cc968b1b97396b80ee238b56d4",
     "spec/events.schema.json": "3826ca851962a0bc7ea05e84ce18f2f61fcebd33ab29302d1c55c54aad2748d9",
     "spec/tool.schema.json": "c19ff684a54c125f94f2fbf47bc9d920aeb06db7732a9be806f8b67624283d60",
     "spec/step.schema.json": "c0abc7e4b75866c4fb61c8d033290de15e0442f6c6a16d7ff7f222735949484f",
     "spec/audit.schema.json": "8b1d867c896b55ca2cf4221cd930df921db95cdf4bec6b6ea7b94cbace894515",
-    "spec/openapi.yaml": "900a2ed4fc3310a5ec8187d524efd087824600e672f53bb711cccb1c65eda8cc"
+    "spec/openapi.yaml": "3cca73e6d5d5a08ffd8ef3ebb030b1686fe215c9cf614f46c041f788a03f4110"
   }
 }

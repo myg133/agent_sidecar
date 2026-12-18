@@ -92,7 +92,8 @@
         },
         "modelId": {
           "type": "string",
-          "maxLength": 80
+          "maxLength": 80,
+          "description": "模型标识（企业集中管理时由平台运行时下发）；按引擎 model_source 模式决定是否注入引擎（env / argv 占位符）。"
         },
         "baseUrl": {
           "type": "string",

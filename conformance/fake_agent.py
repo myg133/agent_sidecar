@@ -75,6 +75,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--tool-args", default=None, help="工具入参（JSON 字符串），用于越界边界用例")
     ap.add_argument("--no-complete", action="store_true", help="不交付结构化结果")
     ap.add_argument("--dirs-probe", action="store_true", help="把 cwd 与三块目录环境变量写进最终输出")
+    ap.add_argument("--probe-env", default=None, help="逗号分隔环境变量名：输出其值指纹（sha256 前 12 位）或 null")
+    ap.add_argument("--probe-argv", action="store_true", help="把完整 argv 写进最终输出（验证占位符渲染）")
     ap.add_argument("--deltas", type=int, default=3, help="增量条数")
     ap.add_argument("--text", default=None, help="最终文本（JSON 字符串）")
     args, _unknown = ap.parse_known_args(argv)
@@ -221,19 +223,28 @@ def main(argv: list[str]) -> int:
 
     sid = args.resume_from or str(uuid.uuid4())
     text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)
+    probe: dict = {}
     if args.dirs_probe:
-        text = json.dumps(
-            {
-                "summary": "已收到",
-                "dirs": {
-                    "cwd": os.getcwd(),
-                    "codeDir": os.environ.get("AGENT_SIDECAR_CODE_DIR"),
-                    "artifactDir": os.environ.get("AGENT_SIDECAR_ARTIFACT_DIR"),
-                    "sessionDir": os.environ.get("AGENT_SIDECAR_SESSION_DIR"),
-                },
-            },
-            ensure_ascii=False,
-        )
+        probe["dirs"] = {
+            "cwd": os.getcwd(),
+            "codeDir": os.environ.get("AGENT_SIDECAR_CODE_DIR"),
+            "artifactDir": os.environ.get("AGENT_SIDECAR_ARTIFACT_DIR"),
+            "sessionDir": os.environ.get("AGENT_SIDECAR_SESSION_DIR"),
+        }
+    if args.probe_env:
+        import hashlib
+
+        env_probe = {}
+        for name in [n.strip() for n in args.probe_env.split(",") if n.strip()]:
+            value = os.environ.get(name)
+            env_probe[name] = (
+                None if value is None else hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            )
+        probe["env"] = env_probe
+    if args.probe_argv:
+        probe["argv"] = list(sys.argv)
+    if probe:
+        text = json.dumps({"summary": "已收到", **probe}, ensure_ascii=False)
 
     def emit_start() -> None:
         if args.fmt == "pi":

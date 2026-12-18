@@ -86,6 +86,16 @@ sidecar 按下面的映射注入给**引擎进程的环境变量**（令牌只�
 pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短期令牌，令牌由平台
 自管的模型网关验签（见契约 CHANGELOG v2）。
 
+**模型配置两种模式兼容**（企业集中管理 ↔ 引擎 CLI 自配）：
+- 引擎配置可选 `"model_source": "platform" | "engine"`；缺省按是否存在注入通道
+  （`model_env` 或 `{{modelId}}`/`{{baseUrl}}` 占位符）自动推断：
+  - `platform`（企业集中管理）：平台在 `runtime.modelId / baseUrl / modelToken` 实时下发；
+    sidecar 按 `model_env` 注入环境变量，并把 `{{modelId}}`/`{{baseUrl}}` 渲染进 argv。
+    **令牌只允许进环境变量**（没有 `{{modelToken}}` 占位符）：不落盘、不写日志、不进回调负载。
+  - `engine`（CLI 自配）：sidecar 不注入任何平台模型字段（v1 行为），平台下发的模型字段被忽略。
+- `GET /v1/capabilities` 的 `engines[].modelSource` 如实自描述当前模式；`platform` 却没有任何注入
+  通道、或 `engine` 却配了 `model_env`/模型占位符 → **启动期 fail-fast**（配置错误不静默降级）。
+
 ---
 
 ## 通用能力（可选）
@@ -193,7 +203,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 78/78、Python 参考实现 78/78。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 81/81、Python 参考实现 81/81。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---

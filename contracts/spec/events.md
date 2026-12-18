@@ -165,6 +165,20 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 > （`MCP tool call requires approval, but approval policy is never`）。
 > 安全性由外层容器/沙箱保证——**sidecar 应运行在隔离环境中**。
 
+### 模型配置来源（两模式兼容）
+
+引擎配置 `model_source` 可选 `engine` / `platform`；缺省按是否存在注入通道
+（`model_env` 或 `{{modelId}}`/`{{baseUrl}}` 占位符）自动推断：
+
+| 模式 | 语义 | 注入 |
+|---|---|---|
+| `platform` | 企业集中管理：平台在 `runtime.modelId/baseUrl/modelToken` 实时下发 | `model_env` 映射环境变量；`{{modelId}}`/`{{baseUrl}}` 渲染进 argv；**令牌只进环境变量**（无 argv 占位符，不落盘/不写日志/不进回调负载） |
+| `engine` | 引擎 CLI 自配（v1 行为） | 不注入任何平台模型字段；平台下发的模型字段被忽略 |
+
+- `GET /v1/capabilities` 的 `engines[].modelSource` 如实自描述（`engine` / `platform`）。
+- 配置矛盾启动期 fail-fast：`platform` 但无注入通道，或 `engine` 却配了 `model_env`/模型占位符。
+- v1 平台不发模型字段：`platform` 模式下缺失的映射字段跳过不注入（行为同从前）。
+
 ### 引擎工具结果回注（可选，部署方配置）
 
 引擎配置 `"tool_bridge": "stdin"` 时，sidecar 保持引擎子进程 stdin 管道；每次 `tool_call`

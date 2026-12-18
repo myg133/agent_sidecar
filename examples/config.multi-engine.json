@@ -4,6 +4,7 @@
     "pi": {
       "command": ["pi", "-p", "--mode", "json", "--approve", "--no-session", "{{instruction}}"],
       "parser": "pi",
+      "model_source": "platform",
       "model_env": {
         "model": "PI_MODEL",
         "base_url": "PI_BASE_URL",
@@ -21,7 +22,8 @@
     },
     "claude": {
       "command": ["claude", "-p", "{{instruction}}", "--output-format", "stream-json", "--verbose"],
-      "parser": "generic"
+      "parser": "generic",
+      "model_source": "engine"
     },
     "gemini": {
       "command": ["gemini", "-p", "{{instruction}}", "--output-format", "stream-json"],

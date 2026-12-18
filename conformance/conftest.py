@@ -93,6 +93,8 @@ def sidecar(platform, tmp_path):
             callback_url: str | None = None,
             callback_ca_cert: str | None = None,
             skip_if_no_tls: bool = False,
+            model_env: dict[str, str] | None = None,
+            model_source: str | None = None,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
             platform_cfg: dict[str, Any] = {"callback_url": callback_url or platform.callback_url}
@@ -105,6 +107,10 @@ def sidecar(platform, tmp_path):
                 engine_cfg["tool_bridge"] = tool_bridge
             if resume_args is not None:
                 engine_cfg["resume_args"] = resume_args
+            if model_env is not None:
+                engine_cfg["model_env"] = model_env
+            if model_source is not None:
+                engine_cfg["model_source"] = model_source
             cfg = {
                 "platform": platform_cfg,
                 "engines": {"fake": engine_cfg},

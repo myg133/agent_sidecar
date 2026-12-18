@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 78/78、Python 78/78——同一套用例，两种实现，互为可平替**（Linux 实测：Rust 实现约 12s、Python 参考实现约 25s；测试桩 `serve_forever` poll 间隔已调小，teardown 不再每条用例白等 0.5s）。
+**当前状态：Rust 81/81、Python 81/81——同一套用例，两种实现，互为可平替**（Linux 实测：Rust 实现约 12s、Python 参考实现约 25s；测试桩 `serve_forever` poll 间隔已调小，teardown 不再每条用例白等 0.5s）。
 
 > `test_tls.py` 需要 `openssl` 且 Rust 二进制以 `--features tls` 构建（默认构建会自动 skip）。
 
@@ -93,6 +93,7 @@ python conformance/run.py --tb=long            # 完整 traceback
 | `test_tls.py` | **HTTPS 回调（私有 CA）**：测试桩起 TLS 服务 + 一次性 CA/服务器证书，sidecar 配 `platform.callback_ca_cert` 后全部事件经 TLS 送达；无 `openssl` 或 sidecar 未启用 `tls` feature 时自动 skip |
 | `test_session_lock.py` | **会话锁**：同实例 / 两个共享 work_root 的 sidecar 进程之间，同 session 第二活跃 attempt → 409 `STALE_SESSION`；取消/收敛后锁释放可再派 |
 | `test_workdirs.py` | **目录三块分离**：引擎 cwd=code 目录；`AGENT_SIDECAR_CODE_DIR`/`ARTIFACT_DIR`/`SESSION_DIR` 三者互不相同且真实存在；同会话跨 run 复用 session 目录，code/artifacts 按 run 隔离 |
+| `test_model_config.py` | **模型配置两模式兼容**：`platform` 模式按 `model_env` 注入 `runtime.modelId/baseUrl/modelToken`（令牌指纹验证且不泄漏进事件/RunView）；`engine` 模式忽略平台模型字段；`{{modelId}}`/`{{baseUrl}}` argv 占位符渲染；`Capabilities.engines[].modelSource` 自描述 |
 | `test_multistep.py` | **多步推进**：平台回 `next`（带新 StepSpec）→ 继续跑下一步 → `settled{completed}`；平台回 `next` 但**不带** step → **显式失败**（不谎报完成）；平台回 `retry` → 用同样的步骤重跑（新的 `stepRunId`）；下一步**必须换新 `stepRunId`**（复用旧 id → 显式失败）；换步骤后**工具边界跟着新步骤的声明走** |
 
 ### 覆盖边界（诚实说明）
