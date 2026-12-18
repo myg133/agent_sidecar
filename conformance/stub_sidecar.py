@@ -307,6 +307,7 @@ class Sidecar:
         self.config = config
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
+        self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
         self.engines = config.get("engines", {})
         self.runs: dict[str, Run] = {}
         self.accepted: dict[str, dict] = {}  # attemptId -> 受理回执（幂等）
@@ -336,11 +337,16 @@ class Sidecar:
         headers = {"Content-Type": "application/json"}
         if self.callback_token:
             headers["Authorization"] = f"Bearer {self.callback_token}"
+        ssl_ctx = None
+        if self.callback_ca_cert:
+            import ssl
+
+            ssl_ctx = ssl.create_default_context(cafile=self.callback_ca_cert)
         for i in range(attempts):
             req = urllib.request.Request(url, data=data, headers=headers)
             delay = 0.1 * (i + 1)
             try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
                     body = resp.read().decode("utf-8")
                     return json.loads(body) if body else {}
             except urllib.error.HTTPError as exc:

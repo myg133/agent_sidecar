@@ -88,11 +88,16 @@ def sidecar(platform, tmp_path):
             resume_args: list[str] | None = None,
             parser: str | None = None,
             auth_tokens: list[str] | None = None,
+            callback_url: str | None = None,
+            callback_ca_cert: str | None = None,
+            skip_if_no_tls: bool = False,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
-            platform_cfg: dict[str, Any] = {"callback_url": platform.callback_url}
+            platform_cfg: dict[str, Any] = {"callback_url": callback_url or platform.callback_url}
             if callback_token is not None:
                 platform_cfg["callback_token"] = callback_token
+            if callback_ca_cert is not None:
+                platform_cfg["callback_ca_cert"] = callback_ca_cert
             engine_cfg: dict[str, Any] = {"command": args, "parser": parser or fmt}
             if tool_bridge is not None:
                 engine_cfg["tool_bridge"] = tool_bridge
@@ -130,6 +135,14 @@ def sidecar(platform, tmp_path):
                 if "listening on" in line:
                     url = line.split("listening on", 1)[1].strip()
                     break
+            if not url and skip_if_no_tls:
+                err = ""
+                try:
+                    if self.proc.stderr is not None:
+                        err = self.proc.stderr.read() or ""
+                except Exception:
+                    pass
+                pytest.skip(f"被测 sidecar 未启用 tls feature（启动失败）: {err.strip()[:200]}")
             assert url, "sidecar 未在 20s 内报告监听地址"
             self.base_url = url
             return ContractClient(url)

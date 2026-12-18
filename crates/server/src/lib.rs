@@ -44,6 +44,9 @@ pub struct PlatformConfig {
     /// 出站回调凭据（可选）：配置后每个回调带 `Authorization: Bearer <token>`。
     #[serde(rename = "callback_token", default)]
     pub callback_token: Option<String>,
+    /// 出站 HTTPS 回调的自定义根证书路径（PEM，可选；仅 `tls` feature 下生效）。
+    #[serde(rename = "callback_ca_cert", default)]
+    pub callback_ca_cert: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -389,8 +392,15 @@ impl Sidecar {
     pub fn new(options: &SidecarOptions) -> Result<Self, String> {
         let raw = std::fs::read_to_string(&options.config_path).map_err(|e| e.to_string())?;
         let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let ca_cert_pem = match &config.platform.callback_ca_cert {
+            Some(path) => {
+                Some(std::fs::read(path).map_err(|e| format!("读取 callback_ca_cert 失败: {e}"))?)
+            }
+            None => None,
+        };
         let client = PlatformClient::new(&config.platform.callback_url)?
-            .with_bearer_token(config.platform.callback_token.clone());
+            .with_bearer_token(config.platform.callback_token.clone())
+            .with_ca_cert(ca_cert_pem);
         let work_root = WorkRoot::new(&options.work_root).map_err(|e| e.to_string())?;
         Ok(Self {
             config,

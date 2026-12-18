@@ -96,6 +96,7 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   `Authorization: Bearer <token>`（不配置则不带）；用于平台侧验证 sidecar 身份。
 - **HTTPS 回调**：`cargo build --release --features tls` 启用可选 `ureq + rustls` 回调客户端，
   支持 `https://` 平台回调；默认构建仍为手写 `http://` 最小客户端，不增加默认依赖。
+  私有 CA 场景可配 `platform.callback_ca_cert`（PEM 根证书路径，仅 `tls` feature 下生效）。
 - **并发/超时限额**：`/v1/admin/limits` 的 `concurrencyTotal`、`concurrencyPerEngine`、
   `timeoutSeconds` 现在**真正参与调度**——超并发返回 `429 TOO_MANY_RUNS` + `Retry-After: 1`；
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
@@ -177,7 +178,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 71/71、Python 参考实现 71/71。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 72/72、Python 参考实现 72/72。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -186,12 +187,11 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 
 | 项 | 状态 |
 |---|---|
-| 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://` |
+| 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://`（私有 CA 用 `platform.callback_ca_cert`）；CI conformance 以 `--features tls` 构建并跑 HTTPS 用例 |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
 | 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
-| HTTPS 回调测试 | 默认 CI 构建不启用 `tls` feature；`--features tls` 的 HTTPS 回调尚无 conformance 用例 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |

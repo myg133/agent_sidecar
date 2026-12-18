@@ -75,8 +75,8 @@ jobs:
         if: matrix.impl == 'rust'
       - name: 安装依赖
         run: pip install jsonschema pyyaml pytest httpx
-      - name: 构建 sidecar（只有 Rust 实现需要）
+      - name: 构建 sidecar（只有 Rust 实现需要；启用 tls 以跑 HTTPS 回调用例）
         if: matrix.impl == 'rust'
-        run: cargo build --release
+        run: cargo build --release --features tls
       - name: 一致性套件
         run: python conformance/run.py

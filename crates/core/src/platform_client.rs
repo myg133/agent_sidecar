@@ -94,6 +94,8 @@ pub struct PlatformClient {
     pub attempts: u32,
     /// 出站回调凭据（可选）：配置后每个回调带 `Authorization: Bearer <token>`。
     pub bearer_token: Option<String>,
+    /// 出站 HTTPS 回调的自定义根证书（PEM，可选；仅 `tls` feature 下生效）。
+    pub ca_cert_pem: Option<Vec<u8>>,
 }
 
 impl PlatformClient {
@@ -103,12 +105,19 @@ impl PlatformClient {
             timeout: Duration::from_secs(10),
             attempts: 4,
             bearer_token: None,
+            ca_cert_pem: None,
         })
     }
 
     /// 设置出站回调的 Bearer token（`None` = 不携带）。
     pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
         self.bearer_token = token;
+        self
+    }
+
+    /// 设置出站 HTTPS 回调的自定义根证书（PEM）。
+    pub fn with_ca_cert(mut self, pem: Option<Vec<u8>>) -> Self {
+        self.ca_cert_pem = pem;
         self
     }
 
@@ -161,13 +170,21 @@ impl PlatformClient {
                 );
                 let timeout = self.timeout;
                 let bearer_token = self.bearer_token.clone();
+                let ca_cert_pem = self.ca_cert_pem.clone();
                 let body = body.to_string();
                 return tokio::task::spawn_blocking(move || {
-                    let agent = ureq::Agent::config_builder()
+                    let mut cfg = ureq::Agent::config_builder()
                         .http_status_as_error(false)
-                        .timeout_global(Some(timeout))
-                        .build()
-                        .new_agent();
+                        .timeout_global(Some(timeout));
+                    if let Some(pem) = ca_cert_pem.as_deref() {
+                        let cert = ureq::tls::Certificate::from_pem(pem)
+                            .map_err(|e| format!("解析 callback_ca_cert 失败: {e}"))?;
+                        let tls = ureq::tls::TlsConfig::builder()
+                            .root_certs(ureq::tls::RootCerts::new_with_certs(&[cert]))
+                            .build();
+                        cfg = cfg.tls_config(tls);
+                    }
+                    let agent = cfg.build().new_agent();
                     let mut req = agent.post(&url).header("Content-Type", "application/json");
                     if let Some(token) = bearer_token.as_deref() {
                         req = req.header("Authorization", &format!("Bearer {token}"));
