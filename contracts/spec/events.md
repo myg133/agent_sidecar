@@ -108,6 +108,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `UNAUTHORIZED` | 401 | 服务身份校验失败 | 停止执行 |
 | `FORBIDDEN` | 403 | 授权失败（含尝试执行被禁动作） | 停止执行 |
 | `IDEMPOTENCY_CONFLICT` | 409 | 同一幂等键收到不同请求体 | 停止，按新键重派 |
+| `NOT_FOUND` | 404 | run / attempt 不存在（或指定 `attemptId` 与当前不匹配） | 按新 attempt 重派 |
 | `STALE_ATTEMPT` | 409 | 执行已失效 | 收尾并回报 `settled` |
 | `STALE_SESSION` | 409 | 会话锁被他人持有 | 收尾 |
 | `SESSION_HISTORY_UNAVAILABLE` | —（`settled.error.code`） | 续跑时平台下发了 `runtime.agentSessionId`，但会话目录缺匹配的历史记录（`sessions/<sessionId>/session.json`） | 平台据已保存的 step 输入与 revision 决定改用全新上下文重派 |

@@ -95,6 +95,9 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
 
   /v1/runs/{runId}/callbacks:
+    servers:
+      - url: https://platform.example.com
+        description: 平台侧回调端点（由部署配置 platform.callback_url 指向；**不是** sidecar 提供的端点）
     post:
       tags: [callback]
       operationId: postCallback
@@ -206,6 +209,40 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Capabilities'
+
+  /healthz:
+    get:
+      tags: [admin]
+      operationId: healthz
+      summary: 存活探针（不鉴权）
+      description: 始终公开（即使配置了 auth.bearer_tokens）。
+      responses:
+        '200':
+          description: 存活
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { const: true }
+
+  /metrics:
+    get:
+      tags: [admin]
+      operationId: metrics
+      summary: Prometheus 文本指标（运维面，不对外承诺版本）
+      description: |
+        文本格式（`text/plain; version=0.0.4`）：`sidecar_runs_active`、
+        `sidecar_runs_settled_total{status}`、`sidecar_callbacks_total{outcome}`。
+        进程内计数不跨重启持久化；受 `auth.bearer_tokens` 保护。
+      responses:
+        '200':
+          description: Prometheus 文本
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
 
   /v1/admin/engines:
     get:
