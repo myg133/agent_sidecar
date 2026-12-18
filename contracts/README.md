@@ -42,6 +42,8 @@ CI 门禁：契约变了但生成物没重生成 → 失败                     
 
 **规则**：
 - 禁止手写生成物；禁止在业务代码里复制契约字段。
+- **多租户不在 sidecar 职责内**：sidecar 不感知租户，事件只发往单一 `platform.callback_url` 且只带
+  `runId` 等执行标识；租户归属、回调路由与隔离由平台 / 调用方自行处理（见 `spec/events.md` §2.1）。
 - 生成物**过一遍 rustfmt**（与 `cargo fmt --check` 同一形态）——否则格式门禁与漂移门禁互相打架；
   CI 因此钉住 Rust 工具链版本（1.96.0），rustfmt 版本漂移会让 `--check` 误报漂移。
 - **关键约束不能只写在 `format` 里**：`format: date-time` 在多数工具链里只是注解、不被强制，

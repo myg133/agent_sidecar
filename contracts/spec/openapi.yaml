@@ -11,6 +11,13 @@ info:
 
     **版本说明**：本文件用 OpenAPI **3.1.0**（而非 3.0.3），因为消息体与事件用 JSON Schema draft 2020-12 表达（`$defs` / `const`），3.1 与之完全对齐，外部 `$ref` 无损；3.0.3 需要把这些关键字降级表达。
 
+    **多租户 / 回调路由边界（归属在平台侧）**：sidecar **不感知租户**，也没有任何租户字段。
+    sidecar → 平台 的全部事件都投递到部署时配置的**单一** `platform.callback_url`（可配一个出站凭据
+    `platform.callback_token`）；事件信封只携带执行标识（`runId` / `attemptId` / `stepRunId` /
+    `sessionId` / `traceId` / `callbackId`）。「这条回调属于哪个租户、哪个任务」由**平台 / 调用方**
+    按 `runId` 等执行标识自行归属与分发（例如回调网关按 `runId` 反查归属）。
+    sidecar 不在事件里附加租户信息，也**不接受请求体下发回调地址**。
+
 servers:
   - url: http://{host}:{port}
     description: sidecar 实例地址（无状态，任意实例均可）
@@ -91,6 +98,10 @@ paths:
       summary: sidecar → 平台 的回调（流式事件与步骤回执）
       description: |
         请求体为 `events.schema.json` 中的事件之一（`turn` / `step_completed` / `tool_call` / `tool_result` / `heartbeat` / `settled`）。
+
+        **归属与路由**：sidecar 只发往配置的单一回调地址，信封只携带 `runId` / `attemptId` /
+        `stepRunId` / `sessionId` / `traceId` / `callbackId` 等执行标识，不含租户字段；
+        回调属于哪个租户 / 哪个任务由平台 / 调用方按这些标识自行归属与分发。
 
         **幂等**：`callbackId` 是逻辑回调幂等键。同一 `callbackId` 的重送沿用原请求体，平台**重放已提交的决定**；
         同键异体返回 `409 IDEMPOTENCY_CONFLICT`。已提交的同键同体重送即使步骤已推进，也可取回原回执。

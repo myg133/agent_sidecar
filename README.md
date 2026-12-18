@@ -179,6 +179,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
+| 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——生成物要过 rustfmt，版本漂移会让 `gen-rust.py --check` 误报漂移 |

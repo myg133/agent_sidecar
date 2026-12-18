@@ -35,6 +35,20 @@
 | `settled` | sidecar → 平台 | 回调 / SSE | — | `ack` |
 | `audit` | sidecar → 平台 | 回调 | — | `ack` |
 
+### 2.1 租户归属与回调路由（**不在 sidecar 职责内**）
+
+- **sidecar 不感知租户**：控制面请求、事件信封、`Runtime` 里都没有租户字段；sidecar 无状态，
+  不维护 run/attempt 与客户、商机、租户的映射（这些映射属于平台 DB）。
+- **单回调地址**：sidecar → 平台的**全部**事件都投递到部署配置的单一 `platform.callback_url`
+  （出站凭据 `platform.callback_token` 也是整个 sidecar 一份）。一个 sidecar 实例只服务一个平台。
+- **信封只带执行标识**：`runId` / `attemptId` / `stepRunId` / `sessionId` / `traceId` / `callbackId`。
+- **归属与分发在平台 / 调用方**：收到回调后，平台/调用方按 `runId`（或 `traceId`）反查这条执行
+  属于哪个租户、哪个任务，再路由到对应处理链路或存储。多租户网关、按租户的鉴权与隔离都由平台侧
+  负责，不需要 sidecar 参与。
+- **不得由请求体下发回调地址**：sidecar 不从 `RunRequest` / `Runtime` 接受 `callbackUrl` 之类字段
+  （否则是 SSRF 与凭据外传）；多平台共用一个 sidecar 池不在本契约支持范围内，应各部署实例或由平台
+  网关统一收口。
+
 ---
 
 ## 3. 流式事件（`events.schema.json`）
