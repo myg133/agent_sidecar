@@ -8,7 +8,7 @@
     "契约正文真值在 spec/ 下；改动正文必须 bump version 并写 CHANGELOG.md。"
   ],
   "files": {
-    "spec/envelope.schema.json": "1b6b0b243c0df690338b2c1ab4c464b131e871f3b124f76d396b097fac567b4c",
+    "spec/envelope.schema.json": "827853eb082a2d0cee050135070a03dc147fb560ca4346077f8b86a09f0fb151",
     "spec/events.schema.json": "3826ca851962a0bc7ea05e84ce18f2f61fcebd33ab29302d1c55c54aad2748d9",
     "spec/tool.schema.json": "c19ff684a54c125f94f2fbf47bc9d920aeb06db7732a9be806f8b67624283d60",
     "spec/step.schema.json": "c0abc7e4b75866c4fb61c8d033290de15e0442f6c6a16d7ff7f222735949484f",

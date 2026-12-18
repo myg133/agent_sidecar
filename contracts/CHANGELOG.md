@@ -20,6 +20,9 @@
 
 2. **`runtime.baseUrl`**：模型接入点（OpenAI 兼容基址）。平台下发，sidecar 不得
    自行选择或改写。
+3. **`runtime.agentSessionId`**：平台持久化的引擎会话绑定（续跑时下发）。sidecar 按
+   引擎配置的 `resume_args` / 环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID` 注入引擎；
+   首次执行不发。非破坏性可选字段，不改 `protocolVersion`。
 
 ### 兼容性
 

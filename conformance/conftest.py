@@ -85,6 +85,7 @@ def sidecar(platform, tmp_path):
             extra: list[str] | None = None,
             callback_token: str | None = None,
             tool_bridge: str | None = None,
+            resume_args: list[str] | None = None,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
             platform_cfg: dict[str, Any] = {"callback_url": platform.callback_url}
@@ -93,6 +94,8 @@ def sidecar(platform, tmp_path):
             engine_cfg: dict[str, Any] = {"command": args, "parser": fmt}
             if tool_bridge is not None:
                 engine_cfg["tool_bridge"] = tool_bridge
+            if resume_args is not None:
+                engine_cfg["resume_args"] = resume_args
             cfg = {
                 "platform": platform_cfg,
                 "engines": {"fake": engine_cfg},

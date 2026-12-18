@@ -110,6 +110,9 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   - 可选 `"tool_bridge": "stdin"`：保持引擎 stdin 管道，每次 `tool_call` 收到平台回执后
     向引擎 stdin 写一行 JSON `{"type":"tool_result","toolName":...,"callbackId":...,"result"|"error":...}`
     （引擎据此继续执行；不配置则保持 `stdin=null` 的既有行为）；
+  - 可选 `"resume_args": ["--session-id", "{{agentSessionId}}"]`：续跑时平台在
+    `runtime.agentSessionId` 下发持久化的引擎会话绑定，sidecar 才追加这些参数并注入
+    环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID`，让引擎恢复到原会话（首次执行不追加）；
   - 多引擎示例见 [`examples/config.multi-engine.json`](examples/config.multi-engine.json)，
     鉴权示例见 [`examples/config.auth.json`](examples/config.auth.json)。
 - **`complete_step` 注入/MCP server 侧实现**仍属于后续能力：`tool_bridge: "stdin"` 解决的是
@@ -160,9 +163,9 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `fake_agent.py` —— 假 agent，5 种模式（normal / slow / hang / crash / badjson）× 2 种真实 JSONL 形态（pi / codex）
 - `harness.py` —— 平台侧桩（兼客户端 + 回调服务端）+ 契约校验器
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
-- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）
+- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 63/63、Python 参考实现 63/63。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 66/66、Python 参考实现 66/66。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -173,8 +176,9 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 |---|---|
 | 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://` |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
-| 断点续跑 | 未实现——无状态模型要求平台重派新 attempt |
+| 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
+| 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——生成物要过 rustfmt，版本漂移会让 `gen-rust.py --check` 误报漂移 |

@@ -15,7 +15,10 @@ badjson      非法 JSON → settled{failed}，错误码指向输出不合法
 
 from __future__ import annotations
 
+import os
 import uuid
+
+import pytest
 
 import conftest
 from conftest import pid_alive, run_view
@@ -182,5 +185,30 @@ def test_run_view_terminal_status_suspended(sidecar, platform):
         evt = _wait_settled(platform, run_id)
         assert evt["runtimeStatus"] == "suspended"
         wait_for(lambda: run_view(client, run_id)["status"] == "waiting", timeout=5, what="终态 waiting")
+    finally:
+        client.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 没有 SIGTERM")
+def test_sigterm_settles_active_run_cancelled(sidecar, platform):
+    """SIGTERM：退出前必须杀光引擎，并 best-effort 向平台补发 settled{cancelled}。"""
+    client = sidecar.start(mode="hang", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        wait_for(lambda: run_view(client, run_id)["status"] == "running", timeout=10, what="引擎进入 running")
+        pid = run_view(client, run_id).get("pid")
+        assert pid_alive(pid)
+
+        sidecar.proc.terminate()
+        sidecar.proc.wait(timeout=10)
+
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=10,
+        )
+        evt = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert evt["runtimeStatus"] == "cancelled"
+        wait_for(lambda: not pid_alive(pid), timeout=10, what="引擎进程随 sidecar 退出被回收")
     finally:
         client.close()

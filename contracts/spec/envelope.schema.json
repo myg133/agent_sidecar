@@ -128,6 +128,12 @@
         "maxCost": {
           "type": "number",
           "minimum": 0
+        },
+        "agentSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "平台持久化的引擎会话绑定（续跑时下发）：新 attempt 用它恢复到原引擎会话（sidecar 按引擎配置的 resume_args/环境变量注入）；首次执行不发。"
         }
       }
     },

@@ -341,6 +341,9 @@ class Sidecar:
         tool_bridge = self.engines[engine_name].get("tool_bridge")
         if tool_bridge not in (None, "stdin"):
             return 422, err("INVALID_PAYLOAD", f"未知 tool_bridge: {tool_bridge}（仅支持 stdin）")
+        agent_session_id = runtime.get("agentSessionId")
+        if agent_session_id is not None and (not isinstance(agent_session_id, str) or not agent_session_id):
+            return 422, err("INVALID_PAYLOAD", "agentSessionId 不能为空")
         if runtime.get("deadlineAt") is not None and _parse_deadline(runtime.get("deadlineAt")) is None:
             return 422, err("INVALID_PAYLOAD", f"deadlineAt 不是合法 RFC3339 时间戳: {runtime.get('deadlineAt')}")
 
@@ -460,6 +463,20 @@ class Sidecar:
         parser = PARSERS[cfg.get("parser", "pi")]()
         cmd = list(cfg["command"])
         tool_bridge_stdin = cfg.get("tool_bridge") == "stdin"
+        # 续跑：runtime.agentSessionId 存在时才追加 resume_args，并注入环境变量
+        agent_sid = run.runtime.get("agentSessionId")
+        env = os.environ.copy()
+        if agent_sid:
+            def _render(tpl: str) -> str:
+                return (
+                    tpl.replace("{{agentSessionId}}", str(agent_sid))
+                    .replace("{{sessionId}}", run.session_id)
+                    .replace("{{instruction}}", str((run.step or {}).get("instruction", "")))
+                    .replace("{{stepRunId}}", str((run.step or {}).get("stepRunId", "")))
+                )
+
+            cmd += [_render(t) for t in (cfg.get("resume_args") or [])]
+            env["AGENT_SIDECAR_AGENT_SESSION_ID"] = str(agent_sid)
         try:
             run.proc = subprocess.Popen(
                 cmd,
@@ -469,6 +486,7 @@ class Sidecar:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=env,
             )
         except Exception as exc:
             return {"kind": "fail", "error": err("ENGINE_SPAWN_FAILED", str(exc))}
@@ -633,16 +651,17 @@ class Sidecar:
             pass
 
     def _settle(self, run: Run, status: str, error: dict | None) -> None:
+        # 在 run.lock 内完成「检查 + 发送」：并发调用者必须等 settled 真正发完才返回
         with run.lock:
             if run.finished:
                 return
             run.finished = True
-        run.status = status
-        payload: dict[str, Any] = {"runtimeStatus": status}
-        if error:
-            # err() 返回 {"error": {...}}，取内层以符合契约的 Error 结构
-            payload["error"] = error.get("error", error) if isinstance(error, dict) else error
-        self._emit(run, "settled", payload, settled=True)
+            run.status = status
+            payload: dict[str, Any] = {"runtimeStatus": status}
+            if error:
+                # err() 返回 {"error": {...}}，取内层以符合契约的 Error 结构
+                payload["error"] = error.get("error", error) if isinstance(error, dict) else error
+            self._emit(run, "settled", payload, settled=True)
 
     # ── 平台 → sidecar ──
     def deliver_reply(self, run_id: str, body: dict) -> None:
@@ -690,7 +709,10 @@ class Sidecar:
             proc = run.proc
             if proc is not None and proc.poll() is None:
                 leaked += 1
+            run.cancel_requested = True
             self._kill(run)
+            # 永远调 _settle（幂等）：若 drive 线程正在发 settled，会在 run.lock 上等它发完
+            self._settle(run, "cancelled", None)
         return leaked
 
     def capabilities(self) -> dict:

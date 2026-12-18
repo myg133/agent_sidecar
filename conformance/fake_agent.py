@@ -69,6 +69,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--mode", choices=MODES, default="normal")
     ap.add_argument("--format", dest="fmt", choices=FORMATS, default="pi")
     ap.add_argument("--delay", type=float, default=0.05, help="slow 模式下每个事件的间隔秒")
+    ap.add_argument("--resume-from", default=None, help="续跑：沿用给定的引擎会话 id（模拟恢复原会话）")
     ap.add_argument("--tool-call", default=None, help="请求一次指定工具")
     ap.add_argument("--tool-loop", action="store_true", help="发工具调用后等 sidecar 从 stdin 回注 tool_result 再继续")
     ap.add_argument("--tool-args", default=None, help="工具入参（JSON 字符串），用于越界边界用例")
@@ -203,7 +204,7 @@ def run_codex(args: argparse.Namespace, tid: str, text: str) -> None:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    sid = str(uuid.uuid4())
+    sid = args.resume_from or str(uuid.uuid4())
     text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)
 
     def emit_start() -> None:

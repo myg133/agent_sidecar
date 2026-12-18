@@ -151,6 +151,13 @@ pub struct Runtime {
     pub max_tokens: Option<u64>,
     #[serde(rename = "maxCost", default, skip_serializing_if = "Option::is_none")]
     pub max_cost: Option<f64>,
+    /// 平台持久化的引擎会话绑定（续跑时下发）：新 attempt 用它恢复到原引擎会话（sidecar 按引擎配置的 resume_args/环境变量注入）；首次执行不发。
+    #[serde(
+        rename = "agentSessionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_session_id: Option<String>,
 }
 
 /// 结构化错误。tool_result 的可修正错误用 HTTP 200 携带本对象，retryable=true 表示 agent 可修正后重发。

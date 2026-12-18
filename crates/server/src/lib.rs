@@ -64,6 +64,11 @@ pub struct EngineConfig {
     /// 不配 = `stdin=null`（既有行为，引擎自己处理工具或交付结构化结果）。
     #[serde(default)]
     pub tool_bridge: Option<String>,
+    /// 续跑参数（可选）：`runtime.agentSessionId` 存在时才追加到 argv。
+    /// 支持 `{{agentSessionId}}`（以及 `{{instruction}}`/`{{input}}`/`{{stepRunId}}`/`{{sessionId}}`）。
+    /// 例：`["--session-id", "{{agentSessionId}}"]`。
+    #[serde(default)]
+    pub resume_args: Vec<String>,
 }
 
 /// 模型配置的环境变量映射（值是**变量名**，不是值本身）。
@@ -121,23 +126,32 @@ fn engine_command_args(
     engine_cfg: &EngineConfig,
     step: &StepSpec,
     session_id: &str,
+    agent_session_id: Option<&str>,
 ) -> Vec<String> {
     let input = step
         .input
         .as_ref()
         .map(Value::to_string)
         .unwrap_or_default();
+    let render = |arg: &str| -> String {
+        arg.replace("{{instruction}}", &step.instruction)
+            .replace("{{input}}", &input)
+            .replace("{{stepRunId}}", &step.step_run_id)
+            .replace("{{sessionId}}", session_id)
+            .replace("{{agentSessionId}}", agent_session_id.unwrap_or(""))
+    };
     let mut args: Vec<String> = engine_cfg
         .command
         .iter()
         .skip(1)
-        .map(|arg| {
-            arg.replace("{{instruction}}", &step.instruction)
-                .replace("{{input}}", &input)
-                .replace("{{stepRunId}}", &step.step_run_id)
-                .replace("{{sessionId}}", session_id)
-        })
+        .map(|arg| render(arg))
         .collect();
+    // 续跑参数：只有平台下发了 agentSessionId 才追加
+    if agent_session_id.is_some() {
+        for tpl in &engine_cfg.resume_args {
+            args.push(render(tpl));
+        }
+    }
     // 仅在 argv 中**没有** `{{instruction}}` 占位符时才追加：两者同时配时不得重复传 instruction。
     let has_placeholder = engine_cfg
         .command
@@ -359,18 +373,9 @@ impl Sidecar {
     /// **顺序闸门**：`settled` 之后不得再发普通事件，且普通事件不得越过已在途的 `settled`。
     /// （取消路径在另一个任务里立刻 settle，而 drive 任务可能正卡在一条 `turn` 的发送上——
     /// 没有闸门时平台会先收到 `settled` 再收到 `step_completed`。）
-    async fn emit(
-        &self,
-        handle: &Arc<RunHandle>,
-        event: &Value,
-        settled: bool,
-    ) -> Option<HttpResponse> {
+    async fn emit(&self, handle: &Arc<RunHandle>, event: &Value) -> Option<HttpResponse> {
         let _gate = handle.event_gate.lock().await;
-        if settled {
-            if handle.settled_emitted.swap(true, Ordering::SeqCst) {
-                return None;
-            }
-        } else if handle.settled_emitted.load(Ordering::SeqCst) {
+        if handle.settled_emitted.load(Ordering::SeqCst) {
             return None;
         }
         self.client.post(&event.to_string()).await
@@ -425,6 +430,15 @@ impl Sidecar {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "INVALID_PAYLOAD",
                     &format!("未知 tool_bridge: {bridge}（仅支持 stdin）"),
+                );
+            }
+        }
+        if let Some(sid) = req.runtime.agent_session_id.as_deref() {
+            if sid.is_empty() {
+                return err_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PAYLOAD",
+                    "agentSessionId 不能为空",
                 );
             }
         }
@@ -652,7 +666,7 @@ impl Sidecar {
                 }
                 let ev = hb_handle.factory().await.event(EventKind::Heartbeat);
                 let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload, false).await {
+                if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload).await {
                     if let Some(v) = resp.json() {
                         if v.get("command").and_then(Value::as_str) == Some("stop") {
                             hb_handle.cancel.store(true, Ordering::SeqCst);
@@ -692,6 +706,7 @@ impl Sidecar {
             engine_cfg,
             &step_snapshot,
             &handle.session_id,
+            handle.runtime.agent_session_id.as_deref(),
         ));
         // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
@@ -714,6 +729,10 @@ impl Sidecar {
         cmd.env("AGENT_SIDECAR_STEP_ID", &step_snapshot.step_id);
         cmd.env("AGENT_SIDECAR_STAGE_ID", &step_snapshot.stage_id);
         cmd.env("AGENT_SIDECAR_SESSION_ID", &handle.session_id);
+        // 续跑：平台下发的引擎会话绑定（只在内存，不写日志）
+        if let Some(sid) = handle.runtime.agent_session_id.as_deref() {
+            cmd.env("AGENT_SIDECAR_AGENT_SESSION_ID", sid);
+        }
         if let Some(input) = &step_snapshot.input {
             cmd.env("AGENT_SIDECAR_INPUT", input.to_string());
         }
@@ -845,7 +864,7 @@ impl Sidecar {
                     ev.engine = Some(handle.runtime.engine.clone());
                     ev.agent_session_id = Some(sid.to_string());
                     let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                    self.emit(handle, &payload, false).await;
+                    self.emit(handle, &payload).await;
                 }
             }
 
@@ -854,7 +873,7 @@ impl Sidecar {
                 let mut e = handle.factory().await.event(EventKind::Turn);
                 e.text = Some(text);
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                self.emit(handle, &payload, false).await;
+                self.emit(handle, &payload).await;
             }
 
             for tc in parser.take_tool_calls() {
@@ -897,7 +916,7 @@ impl Sidecar {
                 e.tool_name = Some(tc.tool_name.clone());
                 e.args = Some(tc.args.clone());
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                let reply = self.emit(handle, &payload, false).await;
+                let reply = self.emit(handle, &payload).await;
                 let Some(reply) = reply else {
                     self.kill_child(handle).await;
                     return StepOutcome::Fail(ProtocolError::new(
@@ -1008,7 +1027,7 @@ impl Sidecar {
         e.status = Some(status);
         e.output = output.clone();
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-        let reply = self.emit(handle, &payload, false).await;
+        let reply = self.emit(handle, &payload).await;
 
         let action = reply
             .as_ref()
@@ -1090,6 +1109,9 @@ impl Sidecar {
         usage: Option<Usage>,
     ) {
         self.release_admission(handle).await;
+        // 整个「检查 finished + 置位 + 发送」都在事件闸门内完成：并发调用者（取消 / kill_all /
+        // drive 任务）必须等 settled 真正发完才返回，不会出现「先退进程、settled 还没发出去」。
+        let _gate = handle.event_gate.lock().await;
         if handle.finished.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1104,7 +1126,9 @@ impl Sidecar {
         e.error = error;
         e.usage = usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-        self.emit(handle, &payload, true).await;
+        if !handle.settled_emitted.swap(true, Ordering::SeqCst) {
+            self.client.post(&payload.to_string()).await;
+        }
 
         // 终态历史有界：只留最近的一部分 handle，防止长期 1:N 运行下内存无限增长。
         let mut runs = self.runs.write().await;
@@ -1137,9 +1161,13 @@ impl Sidecar {
     }
 
     /// 退出时杀光所有 run（不变式：先于 HTTP 关闭）。
-    pub async fn kill_all(&self) -> usize {
+    ///
+    /// 对被中止的活跃 run **并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），
+    /// 让平台不必干等租约过期；平台不可达也不拖住退出流程。
+    pub async fn kill_all(self: &Arc<Self>) -> usize {
         let runs: Vec<Arc<RunHandle>> = self.runs.read().await.values().cloned().collect();
         let mut killed = 0;
+        let mut tasks = Vec::new();
         for handle in runs {
             let alive = {
                 let mut slot = handle.child.lock().await;
@@ -1153,6 +1181,21 @@ impl Sidecar {
             }
             self.kill_child(&handle).await;
             self.release_admission(&handle).await;
+            handle.cancel.store(true, Ordering::SeqCst);
+            let sc = self.clone();
+            let h = handle.clone();
+            tasks.push(tokio::spawn(async move {
+                // 永远调 settle（幂等）：若 drive 任务已置 finished==true 且正在发 settled，
+                // 这里会等它把 settled 发完（同一事件闸门），保证进程退出前不会截断上报。
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sc.settle(&h, "cancelled", None, None),
+                )
+                .await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
         }
         killed
     }
@@ -1478,6 +1521,7 @@ mod tests {
             heartbeat_interval_seconds: Some(5),
             max_tokens: Some(1024),
             max_cost: None,
+            agent_session_id: None,
         }
     }
 
@@ -1492,6 +1536,7 @@ mod tests {
             }),
             instruction_arg: false,
             tool_bridge: None,
+            resume_args: Vec::new(),
         }
     }
 
@@ -1536,6 +1581,7 @@ mod tests {
             model_env: None,
             instruction_arg: false,
             tool_bridge: None,
+            resume_args: Vec::new(),
         };
         let runtime = runtime_with(
             Some("gpt-4o-mini"),
@@ -1666,6 +1712,7 @@ mod instruction_arg_tests {
             model_env: None,
             instruction_arg,
             tool_bridge: None,
+            resume_args: Vec::new(),
         }
     }
 
@@ -1682,7 +1729,7 @@ mod instruction_arg_tests {
             ],
             false,
         );
-        let args = engine_command_args(&cfg, &step(), "sess-1");
+        let args = engine_command_args(&cfg, &step(), "sess-1", None);
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "fix bug");
         assert_eq!(args[4], "sr1");
@@ -1691,9 +1738,14 @@ mod instruction_arg_tests {
     #[test]
     fn instruction_arg_appends_and_legacy_does_not_inject() {
         let step = step();
-        let with_arg = engine_command_args(&engine(&["codex", "exec", "--json"], true), &step, "s");
+        let with_arg = engine_command_args(
+            &engine(&["codex", "exec", "--json"], true),
+            &step,
+            "s",
+            None,
+        );
         assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
-        let legacy = engine_command_args(&engine(&["fake_agent"], false), &step, "s");
+        let legacy = engine_command_args(&engine(&["fake_agent"], false), &step, "s", None);
         assert!(legacy.is_empty());
     }
 
@@ -1701,8 +1753,29 @@ mod instruction_arg_tests {
     fn instruction_arg_does_not_duplicate_placeholder() {
         // 同时配占位符与 instruction_arg=true：占位符已传过 instruction，不得再追加一次
         let cfg = engine(&["pi", "-p", "{{instruction}}"], true);
-        let args = engine_command_args(&cfg, &step(), "s");
+        let args = engine_command_args(&cfg, &step(), "s", None);
         assert_eq!(args, vec!["-p".to_string(), "fix bug".to_string()]);
+    }
+
+    #[test]
+    fn resume_args_appended_only_with_agent_session_id() {
+        let mut cfg = engine(&["pi", "--print"], false);
+        cfg.resume_args = vec!["--session-id".into(), "{{agentSessionId}}".into()];
+        let first = engine_command_args(&cfg, &step(), "s", None);
+        assert_eq!(
+            first,
+            vec!["--print".to_string()],
+            "首次执行不得追加 resume_args"
+        );
+        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"));
+        assert_eq!(
+            resumed,
+            vec![
+                "--print".to_string(),
+                "--session-id".to_string(),
+                "as-1".to_string()
+            ]
+        );
     }
 
     #[test]
