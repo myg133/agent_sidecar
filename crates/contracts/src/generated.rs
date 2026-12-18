@@ -812,6 +812,7 @@ pub struct RunView {
     pub pid: Option<u32>,
     #[serde(rename = "startedAt", default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// attempt 级累计用量（由引擎 JSONL 里的 usage 字段抽取并跨步骤累加；无则省略）。
     #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }

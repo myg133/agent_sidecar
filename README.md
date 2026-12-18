@@ -47,7 +47,7 @@ FDE_SIDECAR=python python conformance/run.py # 改测 Python 参考实现
 启动：
 
 ```bash
-target/release/agent-sidecar --config <engine-config.json> [--host 127.0.0.1] [--port 0] [--work-root <dir>]
+target/release/agent-sidecar --config <engine-config.json> [--host 127.0.0.1] [--port 0] [--work-root <dir>] [--gc-older-than-hours <h>]
 # 打印：sidecar listening on http://127.0.0.1:9100
 # 容器 / K8s 部署用 --host 0.0.0.0（默认只绑本机）
 ```
@@ -101,6 +101,13 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
 - **回调重试**：5xx / 429 / 网络错误用**同一请求体与同一 `callbackId`** 有界退避重试
   （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
+- **用量与清理**：
+  - 引擎 JSONL 里的 `usage`（codex `turn.completed.usage`、pi `message_end.usage` 等）会被抽取：
+    `step_completed.usage`（本步）、`settled.usage` 与 `GET /v1/runs/{id}.usage`（attempt 级累计）；
+  - `--gc-older-than-hours <h>`（默认关闭）：启动时清理超过阈值且无 `run.json` 的工作目录，
+    避免 `work_root/{runId}` 目录无限堆积（不误删带存活记录的目录）；
+  - 孤儿回收带 **PID 复用防护**：Linux 下记录并用 `/proc/<pid>/stat` 的 starttime 校验，
+    标记不匹配说明 PID 已被复用，不再误杀无关进程。
 - **可观测性**：
   - `/metrics`（Prometheus 文本格式）：`sidecar_runs_active`、`sidecar_runs_settled_total{status}`、
     `sidecar_callbacks_total{outcome}`（进程内计数，不跨重启持久化；受 `auth.bearer_tokens` 保护）；
@@ -170,7 +177,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 70/70、Python 参考实现 70/70。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 71/71、Python 参考实现 71/71。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -184,6 +191,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
+| HTTPS 回调测试 | 默认 CI 构建不启用 `tls` feature；`--features tls` 的 HTTPS 回调尚无 conformance 用例 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |

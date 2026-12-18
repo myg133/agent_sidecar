@@ -22,6 +22,30 @@ pub struct RunRecord {
     pub session_id: Option<String>,
     #[serde(default)]
     pub engine: Option<String>,
+    /// 进程启动标记（Linux: /proc/<pid>/stat 的 starttime）：用于防 PID 复用误杀。
+    #[serde(default)]
+    pub start_marker: Option<u64>,
+}
+
+/// 进程启动标记：同 PID 不同次启动取值不同。
+///
+/// Linux 从 `/proc/<pid>/stat` 的第 22 个字段（starttime，单位 clock tick）读取；
+/// 其它平台返回 None（退化为只按 PID 判断——见 `reap_orphans` 的说明）。
+pub fn process_start_marker(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // comm 字段可能含空格/括号：从最后一个 ')' 之后开始数；之后第一个字段是 field 3 (state)。
+        let idx = raw.rfind(')')?;
+        let rest = raw.get(idx + 2..)?;
+        // starttime 是 field 22 → rest 里的第 20 个 token（0-based 19）
+        rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// 工作目录根：每个 run 一个独立子目录。
@@ -58,6 +82,42 @@ impl WorkRoot {
         let _ = fs::remove_file(dir.join("run.json"));
     }
 
+    /// 清理超过给定年龄的工作目录（可选运维能力，默认不启用）。
+    ///
+    /// 有 `run.json` 的目录跳过（可能仍有进程在跑，交给 `reap_orphans` 先处理）。
+    /// 返回被删除的目录名列表。
+    pub fn gc_older_than(&self, max_age: std::time::Duration) -> Vec<String> {
+        let mut removed = Vec::new();
+        let now = std::time::SystemTime::now();
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return removed;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let age = now.duration_since(modified).unwrap_or_default();
+            if age >= max_age
+                && !path.join("run.json").exists()
+                && fs::remove_dir_all(&path).is_ok()
+            {
+                removed.push(
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        removed
+    }
+
     /// 扫描并回收孤儿：返回被回收的 PID 列表。
     ///
     /// **安全原则**：宁可多杀一个已退出的 PID（无副作用），不可漏掉真正在跑的孤儿。
@@ -75,8 +135,16 @@ impl WorkRoot {
                 continue;
             };
             if process_alive(record.pid) {
-                terminate(record.pid);
-                reaped.push(record.pid);
+                // PID 复用防护：若记录带启动标记且当前进程标记不同 → 不是原来的孤儿，跳过
+                let reused = match (record.start_marker, process_start_marker(record.pid)) {
+                    (Some(expected), Some(actual)) => expected != actual,
+                    // 无标记（非 Linux）或读不到当前标记 → 保持旧原则（宁可多杀也不漏）
+                    _ => false,
+                };
+                if !reused {
+                    terminate(record.pid);
+                    reaped.push(record.pid);
+                }
             }
             let _ = fs::remove_file(&path);
         }
@@ -200,6 +268,7 @@ mod tests {
             run_id: "run_x".into(),
             session_id: None,
             engine: None,
+            start_marker: None,
         };
         root.write_record(&dir, &rec).unwrap();
         let raw = fs::read(dir.join("run.json")).unwrap();
@@ -241,6 +310,7 @@ mod tests {
                 run_id: "run_orphan".into(),
                 session_id: None,
                 engine: None,
+                start_marker: None,
             },
         )
         .unwrap();
@@ -262,6 +332,79 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reap_skips_reused_pid_when_start_marker_mismatches() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let tmp = std::env::temp_dir().join(format!("fde-lifecycle-reuse-{}", std::process::id()));
+        let root = WorkRoot::new(&tmp).unwrap();
+        let dir = root.prepare("run_reuse").unwrap();
+
+        let actual = process_start_marker(pid).expect("Linux 应能读到 /proc 启动标记");
+        // 启动标记不匹配 = PID 被复用：绝不误杀无关进程
+        root.write_record(
+            &dir,
+            &RunRecord {
+                pid,
+                run_id: "run_reuse".into(),
+                session_id: None,
+                engine: None,
+                start_marker: Some(actual.wrapping_add(12_345)),
+            },
+        )
+        .unwrap();
+        assert!(
+            root.reap_orphans().is_empty(),
+            "PID 复用（标记不匹配）不该回收"
+        );
+        assert!(process_alive(pid), "无关进程必须仍存活");
+
+        // 标记匹配 → 正常回收
+        root.write_record(
+            &dir,
+            &RunRecord {
+                pid,
+                run_id: "run_reuse".into(),
+                session_id: None,
+                engine: None,
+                start_marker: Some(actual),
+            },
+        )
+        .unwrap();
+        assert_eq!(root.reap_orphans(), vec![pid]);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_removes_old_dirs_but_skips_active_records() {
+        let tmp = std::env::temp_dir().join(format!("fde-lifecycle-gc-{}", std::process::id()));
+        let root = WorkRoot::new(&tmp).unwrap();
+        let stale = root.prepare("run_stale").unwrap();
+        let active = root.prepare("run_active").unwrap();
+        root.write_record(
+            &active,
+            &RunRecord {
+                pid: 0,
+                run_id: "run_active".into(),
+                session_id: None,
+                engine: None,
+                start_marker: None,
+            },
+        )
+        .unwrap();
+        fs::write(stale.join("output.txt"), "old").unwrap();
+        let removed = root.gc_older_than(std::time::Duration::from_secs(0));
+        assert_eq!(removed, vec!["run_stale".to_string()]);
+        assert!(!stale.exists(), "过期且无 run.json 的目录应被清理");
+        assert!(active.exists(), "带 run.json 的目录必须跳过");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn reap_skips_dead_pids() {
         let tmp = std::env::temp_dir().join(format!("fde-lifecycle-reap-{}", std::process::id()));
@@ -274,6 +417,7 @@ mod tests {
                 run_id: "run_dead".into(),
                 session_id: None,
                 engine: None,
+                start_marker: None,
             },
         )
         .unwrap();

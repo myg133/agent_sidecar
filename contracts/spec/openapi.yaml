@@ -372,7 +372,7 @@ components:
         startedAt: { type: string, format: date-time }
         usage:
           $ref: './envelope.schema.json#/$defs/Usage'
-          # 保留字段：当前实现不填（待从引擎输出抽取 usage 后填充）
+          description: attempt 级累计用量（由引擎 JSONL 里的 usage 字段抽取并跨步骤累加；无则省略）。
 
     Capabilities:
       type: object

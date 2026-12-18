@@ -20,6 +20,7 @@ struct Args {
     host: String,
     port: u16,
     work_root: String,
+    gc_older_than_hours: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -27,6 +28,7 @@ fn parse_args() -> Result<Args, String> {
     let mut host = String::from("127.0.0.1");
     let mut port: u16 = 0;
     let mut work_root = None;
+    let mut gc_older_than_hours: Option<u64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -40,6 +42,14 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--port 非法")?
             }
             "--work-root" => work_root = Some(it.next().ok_or("--work-root 缺参数")?),
+            "--gc-older-than-hours" => {
+                gc_older_than_hours = Some(
+                    it.next()
+                        .ok_or("--gc-older-than-hours 缺参数")?
+                        .parse()
+                        .map_err(|_| "--gc-older-than-hours 非法")?,
+                )
+            }
             other => return Err(format!("未知参数: {other}")),
         }
     }
@@ -53,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
                 .to_string_lossy()
                 .into_owned()
         }),
+        gc_older_than_hours,
     })
 }
 
@@ -93,6 +104,18 @@ async fn main() {
     let reaped = sidecar.work_root.reap_orphans();
     if !reaped.is_empty() {
         eprintln!("[agent-sidecar] 回收上次崩溃遗留的孤儿进程: {reaped:?}");
+    }
+    // 可选：启动时清理超过阈值的工作目录（默认关闭，避免误删会话历史）
+    if let Some(hours) = args.gc_older_than_hours {
+        let removed = sidecar
+            .work_root
+            .gc_older_than(std::time::Duration::from_secs(hours.saturating_mul(3600)));
+        if !removed.is_empty() {
+            eprintln!(
+                "[agent-sidecar] 清理过期工作目录 {} 个: {removed:?}",
+                removed.len()
+            );
+        }
     }
 
     let app = router(sidecar.clone());

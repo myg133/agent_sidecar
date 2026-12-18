@@ -21,7 +21,7 @@ use std::time::Duration;
 use agent_sidecar_contracts::*;
 use agent_sidecar_core::platform_client::{HttpResponse, PlatformClient};
 use agent_sidecar_core::{ids, time, EventFactory};
-use agent_sidecar_lifecycle::{RunRecord, WorkRoot};
+use agent_sidecar_lifecycle::{process_start_marker, RunRecord, WorkRoot};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -208,6 +208,8 @@ pub struct RunHandle {
     pub child: Mutex<Option<Child>>,
     pub work_dir: PathBuf,
     pub replies: Mutex<HashMap<String, Value>>,
+    /// attempt 级累计用量（跨步骤累加；来自引擎 JSONL 的 usage）。
+    pub usage: Mutex<Option<Usage>>,
     /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
     pub admission_released: AtomicBool,
     /// 事件顺序闸门：所有回调串行化，保证「settled 之后不再发普通事件」。
@@ -322,6 +324,27 @@ fn err_response(status: StatusCode, code: &str, message: &str) -> Response {
 /// 统一成功响应。
 fn ok_json<T: Serialize>(value: T) -> Response {
     (StatusCode::OK, Json(value)).into_response()
+}
+
+/// 把一步的 usage 累加进 attempt 级累计值（字段级相加；缺的保持 None）。
+fn merge_usage(acc: &mut Option<Usage>, step: &Usage) {
+    let cur = acc.get_or_insert_with(|| Usage {
+        input_tokens: None,
+        output_tokens: None,
+        cost: None,
+    });
+    cur.input_tokens = match (cur.input_tokens, step.input_tokens) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    cur.output_tokens = match (cur.output_tokens, step.output_tokens) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    cur.cost = match (cur.cost, step.cost) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    };
 }
 
 /// 内部状态字符串 → 契约 `RunViewStatus`。
@@ -531,7 +554,8 @@ impl Sidecar {
                 );
                 old.cancel.store(true, Ordering::SeqCst);
                 self.kill_child(&old).await;
-                self.settle(&old, "cancelled", None, None).await;
+                let old_usage = old.usage.lock().await.clone();
+                self.settle(&old, "cancelled", None, old_usage).await;
             }
         }
 
@@ -619,6 +643,7 @@ impl Sidecar {
             child: Mutex::new(None),
             work_dir,
             replies: Mutex::new(HashMap::new()),
+            usage: Mutex::new(None),
             admission_released: AtomicBool::new(false),
             event_gate: Mutex::new(()),
             settled_emitted: AtomicBool::new(false),
@@ -667,19 +692,23 @@ impl Sidecar {
                 .await
             {
                 StepOutcome::Finish => {
-                    self.settle(&handle, "completed", None, None).await;
+                    let usage = handle.usage.lock().await.clone();
+                    self.settle(&handle, "completed", None, usage).await;
                     return;
                 }
                 StepOutcome::Fail(error) => {
-                    self.settle(&handle, "failed", Some(error), None).await;
+                    let usage = handle.usage.lock().await.clone();
+                    self.settle(&handle, "failed", Some(error), usage).await;
                     return;
                 }
                 StepOutcome::Suspend => {
-                    self.settle(&handle, "suspended", None, None).await;
+                    let usage = handle.usage.lock().await.clone();
+                    self.settle(&handle, "suspended", None, usage).await;
                     return;
                 }
                 StepOutcome::Cancelled => {
-                    self.settle(&handle, "cancelled", None, None).await;
+                    let usage = handle.usage.lock().await.clone();
+                    self.settle(&handle, "cancelled", None, usage).await;
                     return;
                 }
                 StepOutcome::Advance(step) => {
@@ -800,6 +829,7 @@ impl Sidecar {
                 run_id: handle.run_id.clone(),
                 session_id: Some(handle.session_id.clone()),
                 engine: Some(handle.runtime.engine.clone()),
+                start_marker: process_start_marker(pid),
             },
         );
         *handle.status.write().await = "running".to_string();
@@ -1044,7 +1074,8 @@ impl Sidecar {
                         format!("引擎未给出结束标志{}", stderr_suffix(&stderr_tail)),
                     ));
                 }
-                self.complete_step(handle, parser.output_text()).await
+                self.complete_step(handle, parser.output_text(), parser.usage())
+                    .await
             }
         }
     }
@@ -1057,6 +1088,7 @@ impl Sidecar {
         self: &Shared,
         handle: &Arc<RunHandle>,
         output_text: Option<&str>,
+        step_usage: Option<Usage>,
     ) -> StepOutcome {
         let mut status = CallbackEventStatus::MissingOutput;
         let mut output: Option<Value> = None;
@@ -1066,9 +1098,14 @@ impl Sidecar {
                 status = CallbackEventStatus::Submitted;
             }
         }
+        if let Some(u) = &step_usage {
+            let mut acc = handle.usage.lock().await;
+            merge_usage(&mut acc, u);
+        }
         let mut e = handle.factory().await.event(EventKind::StepCompleted);
         e.status = Some(status);
         e.output = output.clone();
+        e.usage = step_usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
         let reply = self.emit(handle, &payload).await;
 
@@ -1253,9 +1290,10 @@ impl Sidecar {
             tasks.push(tokio::spawn(async move {
                 // 永远调 settle（幂等）：若 drive 任务已置 finished==true 且正在发 settled，
                 // 这里会等它把 settled 发完（同一事件闸门），保证进程退出前不会截断上报。
+                let usage = h.usage.lock().await.clone();
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    sc.settle(&h, "cancelled", None, None),
+                    sc.settle(&h, "cancelled", None, usage),
                 )
                 .await;
             }));
@@ -1320,7 +1358,7 @@ async fn get_run(
         agent_session_id,
         pid: Some(handle.pid.load(Ordering::SeqCst)),
         started_at: Some(time::format_rfc3339(handle.started_unix)),
-        usage: None,
+        usage: handle.usage.lock().await.clone(),
     };
     ok_json(view)
 }
@@ -1385,7 +1423,8 @@ async fn post_cancel(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String
     }
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
-    sc.settle(&handle, "cancelled", None, None).await;
+    let usage = handle.usage.lock().await.clone();
+    sc.settle(&handle, "cancelled", None, usage).await;
     (
         StatusCode::ACCEPTED,
         Json(AcceptReceipt {
@@ -1475,7 +1514,8 @@ async fn post_admin_kill(State(sc): State<Shared>, AxumPath(run_id): AxumPath<St
     }
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
-    sc.settle(&handle, "cancelled", None, None).await;
+    let usage = handle.usage.lock().await.clone();
+    sc.settle(&handle, "cancelled", None, usage).await;
     (
         StatusCode::ACCEPTED,
         Json(AcceptReceipt {

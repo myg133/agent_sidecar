@@ -116,6 +116,22 @@ def _normalize_step(raw: Any) -> dict | None:
 # ── 引擎解析器：把外部 agent 的 JSONL 翻译成契约事件 ──────────────────────
 
 
+def _usage_from(v: Any) -> dict | None:
+    """引擎 JSONL 的 usage 对象 → 契约 Usage（inputTokens/outputTokens/cost）。"""
+    if not isinstance(v, dict):
+        return None
+    out: dict[str, Any] = {}
+    raw_in = v.get("input_tokens", v.get("inputTokens"))
+    raw_out = v.get("output_tokens", v.get("outputTokens"))
+    if isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool):
+        out["inputTokens"] = int(raw_in)
+    if isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool):
+        out["outputTokens"] = int(raw_out)
+    if isinstance(v.get("cost"), (int, float)) and not isinstance(v.get("cost"), bool):
+        out["cost"] = float(v["cost"])
+    return out or None
+
+
 class ParseError(Exception):
     pass
 
@@ -129,6 +145,7 @@ class PiParser:
         self.agent_session_id: str | None = None
         self.output_text: str | None = None
         self.tool_calls: list[dict] = []
+        self.usage: dict | None = None
         self.finished = False
 
     def feed(self, line: str) -> list[dict]:
@@ -148,6 +165,9 @@ class PiParser:
                 out.append({"type": "text", "text": ev["delta"]})
         elif t == "message_end":
             msg = rec.get("message") or {}
+            usage = _usage_from(rec.get("usage")) or _usage_from(msg.get("usage"))
+            if usage:
+                self.usage = usage
             content = msg.get("content") or []
             text = "".join(c.get("text", "") for c in content if isinstance(c, dict))
             if text:
@@ -173,6 +193,7 @@ class CodexParser:
         self.agent_session_id: str | None = None
         self.output_text: str | None = None
         self.tool_calls: list[dict] = []
+        self.usage: dict | None = None
         self.finished = False
 
     def feed(self, line: str) -> list[dict]:
@@ -198,6 +219,9 @@ class CodexParser:
                 self.output_text = item["text"]
                 out.append({"type": "text", "text": item["text"]})
         elif t == "turn.completed":
+            usage = _usage_from(rec.get("usage"))
+            if usage:
+                self.usage = usage
             self.finished = True
         return out
 
@@ -212,6 +236,7 @@ class RawTextParser:
         self.output_text: str | None = None
         self.lines: list[str] = []
         self.tool_calls: list[dict] = []
+        self.usage: dict | None = None
         self.finished = True  # EOF 即结束
 
     def feed(self, line: str) -> list[dict]:
@@ -253,6 +278,7 @@ class Run:
         self.last_activity = time.time()
         self.started_at = now_iso()
         self.last_callback_id: str | None = None
+        self.usage: dict | None = None
 
     def await_reply(self, callback_id: str, timeout: float) -> dict | None:
         ev = threading.Event()
@@ -603,7 +629,14 @@ class Sidecar:
             if not parser.finished:
                 return {"kind": "fail", "error": err("AGENT_OUTPUT_INVALID", "引擎未给出结束标志")}
             # 引擎正常结束 → 产出 step_completed，由平台裁决 next/retry/finish/fail/suspend
-            return self._complete_step(run, parser)
+            step_usage = getattr(parser, "usage", None)
+            if step_usage:
+                if run.usage is None:
+                    run.usage = {}
+                for key in ("inputTokens", "outputTokens", "cost"):
+                    if key in step_usage:
+                        run.usage[key] = run.usage.get(key, 0) + step_usage[key]
+            return self._complete_step(run, parser, step_usage)
         except subprocess.TimeoutExpired:
             self._kill(run)
             return {"kind": "fail", "error": err("TIMEOUT", "引擎未在预期时间内结束")}
@@ -621,7 +654,7 @@ class Sidecar:
         except Exception:
             return time.time() + 3600
 
-    def _complete_step(self, run: Run, parser: Any) -> dict:
+    def _complete_step(self, run: Run, parser: Any, step_usage: dict | None = None) -> dict:
         """交付一步的结构化结果，交由平台裁决——这是系统流程与 agent 流程的唯一交接点。
 
         裁决为 ``next`` / ``retry`` 时，回执里必须带下一步的 ``StepSpec``：
@@ -639,6 +672,8 @@ class Sidecar:
         payload: dict[str, Any] = {"status": status}
         if output is not None:
             payload["output"] = output
+        if step_usage:
+            payload["usage"] = step_usage
         reply = self._emit(run, "step_completed", payload)
         action = (reply or {}).get("stepAction")
         if not isinstance(action, dict):
@@ -704,6 +739,8 @@ class Sidecar:
                 }.get(status, "settled_failed")
                 self.metrics[key] += 1
             payload: dict[str, Any] = {"runtimeStatus": status}
+            if run.usage:
+                payload["usage"] = dict(run.usage)
             if error:
                 # err() 返回 {"error": {...}}，取内层以符合契约的 Error 结构
                 payload["error"] = error.get("error", error) if isinstance(error, dict) else error
@@ -882,13 +919,16 @@ class _Handler(BaseHTTPRequestHandler):
             if want is not None and want != run.attempt_id:
                 self._send(404, err("NOT_FOUND", f"{run_id} 的 attempt {want} 不在本实例"))
                 return
-            self._send(200, {
+            view: dict[str, Any] = {
                 "runId": run.run_id, "attemptId": run.attempt_id,
                 "status": _view_status(run.status),
                 "sessionId": run.session_id,
                 "startedAt": run.started_at,
                 "pid": run.proc.pid if run.proc else None,
-            })
+            }
+            if run.usage:
+                view["usage"] = dict(run.usage)
+            self._send(200, view)
         elif self.path.startswith("/v1/admin/runs"):
             self._send(200, {"items": [
                 {"runId": r.run_id, "attemptId": r.attempt_id, "sessionId": r.session_id,

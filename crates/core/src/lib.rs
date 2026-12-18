@@ -7,7 +7,7 @@ pub mod ids;
 pub mod platform_client;
 pub mod time;
 
-use agent_sidecar_contracts::{CallbackEvent, EventKind, Id, ProtocolError};
+use agent_sidecar_contracts::{CallbackEvent, EventKind, Id, ProtocolError, Usage};
 /// 引擎解析错误：解析失败必须显式报错，不得静默丢弃。
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -48,6 +48,10 @@ pub trait Parser: Send + Sync {
     /// EOF 是否等价于正常结束（`raw_text` 这类没有显式结束标志的 parser）。
     fn finished_on_eof(&self) -> bool {
         false
+    }
+    /// 引擎自报的用量（JSONL 里的 usage）；没有则 None。
+    fn usage(&self) -> Option<Usage> {
+        None
     }
     /// 取出待发起的工具调用。
     fn take_tool_calls(&mut self) -> Vec<ToolCall>;

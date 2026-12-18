@@ -7,8 +7,12 @@ on:
 
 jobs:
   rust:
-    name: Rust 构建与单测
-    runs-on: ubuntu-latest
+    name: Rust 构建与单测（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       # 工具链版本钉死：生成器要过 rustfmt，版本漂移会让 `gen-rust.py --check` 在 CI 里误报漂移。

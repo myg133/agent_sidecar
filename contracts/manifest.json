@@ -13,6 +13,6 @@
     "spec/tool.schema.json": "c19ff684a54c125f94f2fbf47bc9d920aeb06db7732a9be806f8b67624283d60",
     "spec/step.schema.json": "c0abc7e4b75866c4fb61c8d033290de15e0442f6c6a16d7ff7f222735949484f",
     "spec/audit.schema.json": "8b1d867c896b55ca2cf4221cd930df921db95cdf4bec6b6ea7b94cbace894515",
-    "spec/openapi.yaml": "e5ca1fc2b37a7cedadd66055d98644d9f3a0979d93c1a12fa990e901f625a9e1"
+    "spec/openapi.yaml": "25494d70042e899b1d86a9cb96833dcb6c9278aa825b786403653c73e8b8d9a2"
   }
 }

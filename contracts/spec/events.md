@@ -43,7 +43,7 @@
 | `Runtime` | `maxTokens` / `maxCost` | 保留：sidecar 不消费，不改变执行上限 |
 | `RunRequest.agent` | `id` / `version` | 保留：sidecar 不消费 |
 | `RunView` | `leaseUntil` | 保留：当前实现不填（租约真相在平台侧） |
-| `RunView` | `usage` | 保留：当前实现不填（待引擎输出 usage 抽取） |
+| `RunView` / `step_completed` / `settled` | `usage` | **已实现**：从引擎 JSONL 的 `usage` 字段抽取（`input_tokens`/`inputTokens` 等 snake/camel 兼容）；`step_completed.usage` 为本步、`settled.usage` 与 `RunView.usage` 为 attempt 级累计 |
 | `EngineCapability` | `supportsResume` | **已实现**：由引擎配置是否含 `resume_args` 决定（`true` = 可接受 `runtime.agentSessionId` 恢复会话） |
 | `RunView` | `startedAt` | **已实现**：attempt 开始时间（RFC3339） |
 
@@ -133,7 +133,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 |---|---|---|---|
 | `pi` | `pi --print --mode json` | **token 级** | 首条 `session.id` |
 | `codex` | `codex exec --json` | **整段** | 首条 `thread.started.thread_id` |
-| `raw_text` | 纯文本输出 | 每行一段 | 不适用 |
+| `raw_text` | 纯文本输出（EOF 即结束，无结构化输出 → `missing_output`） | 每行一段 | 不适用 |
 | `generic` / `jsonl` | 通用 stream-json 形态（claude/cursor/gemini 等，容忍未知事件） | 由事件决定 | 可选 `session_id`/`sessionId`/`thread_id` |
 
 > **codex 必须加绕过审批参数**，否则任何 MCP 工具调用都会失败

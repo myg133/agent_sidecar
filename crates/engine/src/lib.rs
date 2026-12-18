@@ -9,6 +9,7 @@
 //!   **无 token 增量**，只有 `item.completed` 的 `item.type=="agent_message"` 整段；
 //!   工具调用以 `item.type=="mcp_tool_call"` 出现在 JSONL 里；结束标志是 `turn.completed`。
 
+use agent_sidecar_contracts::Usage;
 use agent_sidecar_core::{EngineEvent, ParseError, Parser, ToolCall};
 use serde_json::Value;
 
@@ -20,12 +21,34 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// 从引擎 JSONL 的 `usage` 对象抽取契约 `Usage`（兼容 snake_case / camelCase）。
+fn usage_from_value(v: &Value) -> Option<Usage> {
+    let input = v
+        .get("input_tokens")
+        .or_else(|| v.get("inputTokens"))
+        .and_then(Value::as_u64);
+    let output = v
+        .get("output_tokens")
+        .or_else(|| v.get("outputTokens"))
+        .and_then(Value::as_u64);
+    let cost = v.get("cost").and_then(Value::as_f64);
+    if input.is_none() && output.is_none() && cost.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cost,
+    })
+}
+
 /// `pi --print --mode json` 的解析器。
 #[derive(Debug, Default)]
 pub struct PiParser {
     agent_session_id: Option<String>,
     output_text: Option<String>,
     tool_calls: Vec<ToolCall>,
+    usage: Option<Usage>,
     finished: bool,
 }
 
@@ -58,6 +81,13 @@ impl Parser for PiParser {
             }
             "message_end" => {
                 let msg = rec.get("message");
+                if let Some(usage) = rec
+                    .get("usage")
+                    .and_then(usage_from_value)
+                    .or_else(|| msg.and_then(|m| m.get("usage")).and_then(usage_from_value))
+                {
+                    self.usage = Some(usage);
+                }
                 if let Some(content) = msg.and_then(|m| m.get("content")).and_then(Value::as_array)
                 {
                     let text: String = content
@@ -88,12 +118,21 @@ impl Parser for PiParser {
                     }
                 }
             }
+            "turn_end" => {
+                if let Some(usage) = rec.get("usage").and_then(usage_from_value) {
+                    self.usage = Some(usage);
+                }
+            }
             "agent_settled" => {
                 self.finished = true;
             }
             _ => {}
         }
         Ok(out)
+    }
+
+    fn usage(&self) -> Option<Usage> {
+        self.usage.clone()
     }
 
     fn agent_session_id(&self) -> Option<&str> {
@@ -119,6 +158,7 @@ pub struct CodexParser {
     agent_session_id: Option<String>,
     output_text: Option<String>,
     tool_calls: Vec<ToolCall>,
+    usage: Option<Usage>,
     finished: bool,
 }
 
@@ -168,11 +208,18 @@ impl Parser for CodexParser {
                 }
             }
             "turn.completed" => {
+                if let Some(usage) = rec.get("usage").and_then(usage_from_value) {
+                    self.usage = Some(usage);
+                }
                 self.finished = true;
             }
             _ => {}
         }
         Ok(out)
+    }
+
+    fn usage(&self) -> Option<Usage> {
+        self.usage.clone()
     }
 
     fn agent_session_id(&self) -> Option<&str> {
@@ -207,6 +254,7 @@ pub struct GenericParser {
     agent_session_id: Option<String>,
     output_text: Option<String>,
     tool_calls: Vec<ToolCall>,
+    usage: Option<Usage>,
     finished: bool,
 }
 
@@ -286,6 +334,14 @@ impl Parser for GenericParser {
         let rec: Value = serde_json::from_str(line)
             .map_err(|e| ParseError::Json(format!("generic JSONL 解析失败: {e}")))?;
         let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        // usage 可能出现在顶层或 message 内；任何一条记录自报了用量都记下来
+        if let Some(usage) = rec.get("usage").and_then(usage_from_value).or_else(|| {
+            rec.get("message")
+                .and_then(|m| m.get("usage"))
+                .and_then(usage_from_value)
+        }) {
+            self.usage = Some(usage);
+        }
         let mut out = Vec::new();
 
         if let Some(sid) = non_empty_str(&rec, "session_id")
@@ -443,6 +499,10 @@ impl Parser for GenericParser {
         self.finished
     }
 
+    fn usage(&self) -> Option<Usage> {
+        self.usage.clone()
+    }
+
     fn take_tool_calls(&mut self) -> Vec<ToolCall> {
         std::mem::take(&mut self.tool_calls)
     }
@@ -550,6 +610,32 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tool_name, "read_customer");
         assert_eq!(calls[0].args["customerId"], "c1");
+    }
+
+    #[test]
+    fn codex_extracts_usage_from_turn_completed() {
+        let mut p = CodexParser::default();
+        p.feed(r#"{"type":"turn.completed","usage":{"input_tokens":13144,"output_tokens":5}}"#)
+            .unwrap();
+        let u = p.usage().expect("应抽出 usage");
+        assert_eq!(u.input_tokens, Some(13144));
+        assert_eq!(u.output_tokens, Some(5));
+    }
+
+    #[test]
+    fn pi_and_generic_extract_usage() {
+        let mut pi = PiParser::default();
+        pi.feed(r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"inputTokens":10,"outputTokens":2}}}"#)
+            .unwrap();
+        assert_eq!(pi.usage().and_then(|u| u.input_tokens), Some(10));
+
+        let mut g = GenericParser::default();
+        g.feed(r#"{"type":"result","usage":{"input_tokens":7,"output_tokens":3,"cost":0.5}}"#)
+            .unwrap();
+        let u = g.usage().expect("应抽出 usage");
+        assert_eq!(u.input_tokens, Some(7));
+        assert_eq!(u.output_tokens, Some(3));
+        assert_eq!(u.cost, Some(0.5));
     }
 
     #[test]

@@ -399,3 +399,23 @@ def test_tool_result_delivered_to_engine_via_stdin_bridge(sidecar, platform, fmt
         )
     finally:
         client.close()
+
+
+def test_engine_usage_reported_in_step_settled_and_runview(sidecar, platform):
+    """引擎 JSONL 里的 usage 必须被抽出：step_completed.usage、settled.usage、RunView.usage。"""
+    client = sidecar.start(mode="normal", fmt="codex")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        expected = {"inputTokens": 13144, "outputTokens": 5}
+        done = _events_of(platform, run_id, "step_completed")
+        assert done and done[0].get("usage") == expected, done
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled.get("usage") == expected, settled
+        wait_for(lambda: run_view(client, run_id).get("usage") == expected, timeout=5, what="RunView.usage")
+    finally:
+        client.close()
