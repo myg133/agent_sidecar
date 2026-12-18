@@ -108,6 +108,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `pi` | `pi --print --mode json` | **token 级** | 首条 `session.id` |
 | `codex` | `codex exec --json` | **整段** | 首条 `thread.started.thread_id` |
 | `raw_text` | 纯文本输出 | 每行一段 | 不适用 |
+| `generic` / `jsonl` | 通用 stream-json 形态（claude/cursor/gemini 等，容忍未知事件） | 由事件决定 | 可选 `session_id`/`sessionId`/`thread_id` |
 
 > **codex 必须加绕过审批参数**，否则任何 MCP 工具调用都会失败
 > （`MCP tool call requires approval, but approval policy is never`）。

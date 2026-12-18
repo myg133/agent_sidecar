@@ -174,11 +174,268 @@ impl Parser for CodexParser {
     }
 }
 
+/// 通用 JSONL 解析器（面向 claude/cursor/gemini 等常见 stream-json 形态）。
+///
+/// 与 `pi`/`codex` 的严格专用解析器不同，`generic` 容忍未知事件类型：
+/// - `assistant` / `message` / `message_end` / `text`：提取文本，收集 content 中的 tool_use/tool_call；
+/// - `tool_call` / `tool_use`：收集工具调用；
+/// - `result` / `completion`：作为最终结构化输出并结束；
+/// - `session` / `thread.started`：记录会话 id；
+/// - `agent_settled` / `turn.completed` / `turn_end` / `done`：标记结束；
+/// - `error`：显式失败（不静默丢弃）；
+/// - 其它已知事件忽略；非法 JSON 仍报错。
+#[derive(Debug, Default)]
+pub struct GenericParser {
+    agent_session_id: Option<String>,
+    output_text: Option<String>,
+    tool_calls: Vec<ToolCall>,
+    finished: bool,
+}
+
+fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn content_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        };
+    }
+    let mut parts = Vec::new();
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "text" || kind == "output_text" {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    } else if let Some(t) = content.get("text").and_then(Value::as_str) {
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(""))
+    }
+}
+
+fn tool_from_value(v: &Value) -> Option<ToolCall> {
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("toolName").and_then(Value::as_str))
+        .or_else(|| v.get("tool").and_then(Value::as_str))?
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let args = v
+        .get("input")
+        .or_else(|| v.get("arguments"))
+        .or_else(|| v.get("args"))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    Some(ToolCall {
+        tool_name: name,
+        args,
+    })
+}
+
+fn collect_tools_from_content(content: &Value, out: &mut Vec<ToolCall>) {
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "tool_use" | "tool_call") {
+                if let Some(call) = tool_from_value(block) {
+                    out.push(call);
+                }
+            }
+        }
+    }
+}
+
+impl Parser for GenericParser {
+    fn feed(&mut self, line: &str) -> Result<Vec<EngineEvent>, ParseError> {
+        let rec: Value = serde_json::from_str(line)
+            .map_err(|e| ParseError::Json(format!("generic JSONL 解析失败: {e}")))?;
+        let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut out = Vec::new();
+
+        if let Some(sid) = non_empty_str(&rec, "session_id")
+            .or_else(|| non_empty_str(&rec, "sessionId"))
+            .or_else(|| non_empty_str(&rec, "thread_id"))
+            .or_else(|| non_empty_str(&rec, "threadId"))
+        {
+            self.agent_session_id = Some(sid.to_string());
+        }
+
+        match ty {
+            "session" | "thread.started" => {
+                if let Some(sid) =
+                    non_empty_str(&rec, "id").or_else(|| non_empty_str(&rec, "thread_id"))
+                {
+                    self.agent_session_id = Some(sid.to_string());
+                }
+            }
+            "assistant" | "message" | "text" | "message_end" | "message_update" => {
+                let text = if ty == "message_update" {
+                    rec.get("assistantMessageEvent")
+                        .and_then(|e| e.get("delta"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            rec.get("assistantMessageEvent")
+                                .and_then(|e| e.get("text"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                } else {
+                    let message = rec.get("message");
+                    message
+                        .and_then(|m| m.get("content"))
+                        .and_then(content_text)
+                        .or_else(|| rec.get("content").and_then(content_text))
+                        .or_else(|| {
+                            rec.get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            rec.get("delta")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                };
+                if let Some(msg) = rec.get("message") {
+                    if let Some(content) = msg.get("content") {
+                        collect_tools_from_content(content, &mut self.tool_calls);
+                    }
+                }
+                if let Some(content) = rec.get("content") {
+                    collect_tools_from_content(content, &mut self.tool_calls);
+                }
+                if let Some(text) = text {
+                    self.output_text = Some(text.clone());
+                    out.push(EngineEvent::Text(text));
+                }
+                if ty == "text" {
+                    self.finished = true;
+                }
+            }
+            "tool_use" | "tool_call" => {
+                if let Some(call) = tool_from_value(&rec) {
+                    self.tool_calls.push(call);
+                }
+            }
+            "item.started" | "item.completed" => {
+                if let Some(item) = rec.get("item") {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("agent_message") => {
+                            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    self.output_text = Some(text.to_string());
+                                    out.push(EngineEvent::Text(text.to_string()));
+                                }
+                            }
+                        }
+                        Some("mcp_tool_call") | Some("tool_call") => {
+                            if let Some(call) = tool_from_value(item) {
+                                self.tool_calls.push(call);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "result" | "completion" => {
+                let text = rec
+                    .get("result")
+                    .or_else(|| rec.get("output"))
+                    .or_else(|| rec.get("content"))
+                    .or_else(|| rec.get("text"))
+                    .and_then(|v| {
+                        if let Some(s) = v.as_str() {
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s.to_string())
+                            }
+                        } else {
+                            content_text(v)
+                        }
+                    });
+                if let Some(text) = text {
+                    self.output_text = Some(text.clone());
+                    if !text.is_empty() {
+                        out.push(EngineEvent::Text(text));
+                    }
+                }
+                self.finished = true;
+            }
+            "agent_settled" | "turn.completed" | "turn_end" | "done" => {
+                self.finished = true;
+            }
+            "error" => {
+                let message = non_empty_str(&rec, "message")
+                    .or_else(|| non_empty_str(&rec, "errorMessage"))
+                    .or_else(|| rec.get("error").and_then(Value::as_str))
+                    .unwrap_or("未知错误");
+                return Err(ParseError::Json(format!("引擎报告错误: {message}")));
+            }
+            "" => {
+                // 无 type 的 JSON：兼容直接返回 { "result"/"content"/"text": ... } 的简单引擎。
+                if let Some(text) = rec
+                    .get("result")
+                    .or_else(|| rec.get("content"))
+                    .or_else(|| rec.get("text"))
+                    .and_then(content_text)
+                {
+                    self.output_text = Some(text.clone());
+                    out.push(EngineEvent::Text(text));
+                    self.finished = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn agent_session_id(&self) -> Option<&str> {
+        self.agent_session_id.as_deref()
+    }
+
+    fn output_text(&self) -> Option<&str> {
+        self.output_text.as_deref()
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn take_tool_calls(&mut self) -> Vec<ToolCall> {
+        std::mem::take(&mut self.tool_calls)
+    }
+}
+
 /// 按名字造 parser。
 pub fn by_name(name: &str) -> Option<Box<dyn Parser>> {
     match name {
         "pi" => Some(Box::new(PiParser::default())),
         "codex" => Some(Box::new(CodexParser::default())),
+        "generic" | "jsonl" => Some(Box::new(GenericParser::default())),
         _ => None,
     }
 }
@@ -247,5 +504,46 @@ mod tests {
             p.feed(r#"{"foo":1}"#),
             Err(ParseError::MissingType)
         ));
+    }
+}
+
+#[cfg(test)]
+mod generic_parser_tests {
+    use super::*;
+
+    #[test]
+    fn generic_parses_assistant_tool_and_result() {
+        let mut p = GenericParser::default();
+        p.feed(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"开始"},{"type":"tool_use","name":"read_file","input":{"path":"a.txt"}}]}}"#).unwrap();
+        assert_eq!(p.output_text(), Some("开始"));
+        let calls = p.take_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool_name, "read_file");
+        let evs = p
+            .feed(r#"{"type":"result","result":"{\"ok\":true}"}"#)
+            .unwrap();
+        assert!(p.finished());
+        assert_eq!(p.output_text(), Some("{\"ok\":true}"));
+        assert_eq!(evs, vec![EngineEvent::Text("{\"ok\":true}".to_string())]);
+    }
+
+    #[test]
+    fn generic_reports_bad_json_and_engine_error() {
+        let mut p = GenericParser::default();
+        assert!(matches!(p.feed("{not json"), Err(ParseError::Json(_))));
+        assert!(matches!(
+            p.feed(r#"{"type":"error","message":"boom"}"#),
+            Err(ParseError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn generic_tolerates_unknown_events() {
+        let mut p = GenericParser::default();
+        assert!(p
+            .feed(r#"{"type":"system","message":"ready"}"#)
+            .unwrap()
+            .is_empty());
+        assert!(!p.finished());
     }
 }

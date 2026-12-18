@@ -1,0 +1,12 @@
+{
+  "platform": { "callback_url": "https://platform.example.com/internal/callbacks" },
+  "auth": {
+    "bearer_tokens": ["replace-with-a-long-random-token"]
+  },
+  "engines": {
+    "pi": {
+      "command": ["pi", "-p", "--mode", "json", "--approve", "--no-session", "{{instruction}}"],
+      "parser": "pi"
+    }
+  }
+}

@@ -20,11 +20,11 @@ jobs:
       - name: 格式化检查
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
       - name: 构建
         run: cargo build --release
       - name: 单测
-        run: cargo test
+        run: cargo test --all-features
 
   contract:
     name: 契约校验与生成物一致性

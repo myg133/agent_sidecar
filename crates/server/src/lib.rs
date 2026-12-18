@@ -22,8 +22,9 @@ use agent_sidecar_contracts::*;
 use agent_sidecar_core::platform_client::{HttpResponse, PlatformClient};
 use agent_sidecar_core::{ids, time, EventFactory};
 use agent_sidecar_lifecycle::{RunRecord, WorkRoot};
-use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -51,6 +52,10 @@ pub struct EngineConfig {
     /// 不配 = 引擎用自己那份模型配置（与 v1 行为一致）。
     #[serde(default)]
     pub model_env: Option<ModelEnv>,
+    /// 当 command 的后续参数中不含 `{{instruction}}` 占位符时，是否把当前 StepSpec.instruction
+    /// 追加为最后一个 argv。占位符支持 `{{instruction}}` / `{{input}}` / `{{stepRunId}}` / `{{sessionId}}`。
+    #[serde(default)]
+    pub instruction_arg: bool,
 }
 
 /// 模型配置的环境变量映射（值是**变量名**，不是值本身）。
@@ -101,11 +106,52 @@ fn default_parser() -> String {
     "pi".to_string()
 }
 
+/// 引擎 argv：支持占位符 `{{instruction}}`/`{{input}}`/`{{stepRunId}}`/`{{sessionId}}`；
+/// 未使用占位符且 `instruction_arg=true` 时，将当前步骤 instruction 追加为最后一个参数。
+/// 既支持 `pi -p ... <prompt>` 这类 argv 传 prompt 的引擎，也保持旧配置（不加占位符/flag）行为不变。
+fn engine_command_args(
+    engine_cfg: &EngineConfig,
+    step: &StepSpec,
+    session_id: &str,
+) -> Vec<String> {
+    let input = step
+        .input
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let mut args: Vec<String> = engine_cfg
+        .command
+        .iter()
+        .skip(1)
+        .map(|arg| {
+            arg.replace("{{instruction}}", &step.instruction)
+                .replace("{{input}}", &input)
+                .replace("{{stepRunId}}", &step.step_run_id)
+                .replace("{{sessionId}}", session_id)
+        })
+        .collect();
+    if engine_cfg.instruction_arg {
+        args.push(step.instruction.clone());
+    }
+    args
+}
+
+/// 可选的控制面 Bearer 鉴权配置。
+/// 不配置或 `bearer_tokens` 为空时保持本地/测试默认行为（不鉴权）。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AuthConfig {
+    /// 允许调用 `/v1/*` 的 Bearer token 列表（常量时间比较；请限制配置文件权限，勿写入日志）。
+    #[serde(default)]
+    pub bearer_tokens: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub platform: PlatformConfig,
     #[serde(default)]
     pub engines: HashMap<String, EngineConfig>,
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
 }
 
 /// 运行配置（CLI）。
@@ -133,6 +179,12 @@ pub struct RunHandle {
     pub child: Mutex<Option<Child>>,
     pub work_dir: PathBuf,
     pub replies: Mutex<HashMap<String, Value>>,
+    /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
+    pub admission_released: AtomicBool,
+    /// 本次 attempt 生效预算（受 /v1/admin/limits.timeoutSeconds 上限约束）。
+    pub effective_budget_seconds: i64,
+    pub effective_deadline_unix: i64,
+    pub started_unix: i64,
 }
 
 impl RunHandle {
@@ -172,7 +224,38 @@ pub struct Sidecar {
     /// attemptId → (受理回执, 请求体指纹)：受理幂等
     pub accepted: Mutex<HashMap<String, (AcceptReceipt, String)>>,
     pub limits: RwLock<Limits>,
+    /// 当前活跃 run 的准入计数（total / per-engine）；用于真正执行 limits。
+    pub admission: Mutex<Admission>,
     pub work_root: WorkRoot,
+}
+
+#[derive(Debug, Default)]
+pub struct Admission {
+    pub total: u32,
+    pub by_engine: HashMap<String, u32>,
+}
+
+impl Admission {
+    fn admit(&mut self, engine: &str, limits: &Limits) -> bool {
+        let engine_active = self.by_engine.get(engine).copied().unwrap_or(0);
+        if self.total >= limits.concurrency_total || engine_active >= limits.concurrency_per_engine
+        {
+            return false;
+        }
+        self.total += 1;
+        *self.by_engine.entry(engine.to_string()).or_insert(0) += 1;
+        true
+    }
+
+    fn release(&mut self, engine: &str) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(count) = self.by_engine.get_mut(engine) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.by_engine.remove(engine);
+            }
+        }
+    }
 }
 
 type Shared = Arc<Sidecar>;
@@ -203,6 +286,7 @@ impl Sidecar {
             runs: RwLock::new(HashMap::new()),
             accepted: Mutex::new(HashMap::new()),
             limits: RwLock::new(Limits::default()),
+            admission: Mutex::new(Admission::default()),
             work_root,
         })
     }
@@ -283,6 +367,38 @@ impl Sidecar {
             }
         };
 
+        // 限额真正参与调度：total/per-engine 并发满 → 429 TOO_MANY_RUNS（可用 Retry-After 重试）。
+        let limits_snapshot = self.limits.read().await.clone();
+        {
+            let mut admission = self.admission.lock().await;
+            if !admission.admit(&req.runtime.engine, &limits_snapshot) {
+                let mut resp = err_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "TOO_MANY_RUNS",
+                    &format!(
+                        "并发配额已满（total={}, per_engine={}）",
+                        limits_snapshot.concurrency_total, limits_snapshot.concurrency_per_engine
+                    ),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return resp;
+            }
+        }
+
+        let now = time::now_unix();
+        let admin_deadline = now.saturating_add(limits_snapshot.timeout_seconds as i64);
+        let effective_deadline_unix = req
+            .runtime
+            .deadline_at
+            .as_deref()
+            .and_then(time::parse_rfc3339)
+            .unwrap_or(i64::MAX)
+            .min(admin_deadline);
+        let effective_budget_seconds = (req.runtime.budget_seconds.unwrap_or(30) as i64)
+            .min(limits_snapshot.timeout_seconds as i64)
+            .max(1);
+
         let handle = Arc::new(RunHandle {
             run_id: req.run_id.clone(),
             attempt_id: req.attempt_id.clone(),
@@ -297,6 +413,10 @@ impl Sidecar {
             child: Mutex::new(None),
             work_dir,
             replies: Mutex::new(HashMap::new()),
+            admission_released: AtomicBool::new(false),
+            effective_budget_seconds,
+            effective_deadline_unix,
+            started_unix: now,
         });
         {
             let mut runs = self.runs.write().await;
@@ -329,14 +449,9 @@ impl Sidecar {
     /// 「整个 attempt 的执行预算，跨步骤累计，先到者为准」），所以多步共用同一份
     /// 预算与截止时间。
     async fn drive(self: Shared, handle: Arc<RunHandle>, engine_cfg: EngineConfig) {
-        let budget = handle.runtime.budget_seconds.unwrap_or(30) as i64;
-        let deadline = handle
-            .runtime
-            .deadline_at
-            .as_deref()
-            .and_then(time::parse_rfc3339)
-            .unwrap_or(i64::MAX);
-        let started = time::now_unix();
+        let budget = handle.effective_budget_seconds;
+        let deadline = handle.effective_deadline_unix;
+        let started = handle.started_unix;
 
         // 心跳：整个 attempt 一条线程（步骤换了，心跳里的 stepRunId 跟着换）
         Self::spawn_heartbeat(&self, &handle);
@@ -423,15 +538,31 @@ impl Sidecar {
             ));
         };
 
+        let step_snapshot = handle.step.read().await.clone();
         let mut cmd = Command::new(&engine_cfg.command[0]);
-        cmd.args(&engine_cfg.command[1..]);
-        cmd.stdout(Stdio::piped())
+        cmd.args(engine_command_args(
+            engine_cfg,
+            &step_snapshot,
+            &handle.session_id,
+        ));
+        // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
+        // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         // 隔离工作目录
         let _ = cmd.current_dir(&handle.work_dir);
         // 模型配置：平台下发的接入点与短期令牌，按引擎配置注入环境变量
         apply_model_env(&mut cmd, engine_cfg, &handle.runtime);
+        // 引擎可通过环境变量读取当前步骤上下文（不写日志；不包含内部令牌）。
+        cmd.env("AGENT_SIDECAR_INSTRUCTION", &step_snapshot.instruction);
+        cmd.env("AGENT_SIDECAR_STEP_ID", &step_snapshot.step_id);
+        cmd.env("AGENT_SIDECAR_STAGE_ID", &step_snapshot.stage_id);
+        cmd.env("AGENT_SIDECAR_SESSION_ID", &handle.session_id);
+        if let Some(input) = &step_snapshot.input {
+            cmd.env("AGENT_SIDECAR_INPUT", input.to_string());
+        }
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -710,6 +841,14 @@ impl Sidecar {
         StepOutcome::Advance(Box::new(step))
     }
 
+    async fn release_admission(&self, handle: &RunHandle) {
+        if handle.admission_released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut admission = self.admission.lock().await;
+        admission.release(&handle.runtime.engine);
+    }
+
     /// 终态上报（只发一次）。
     async fn settle(
         &self,
@@ -718,6 +857,7 @@ impl Sidecar {
         error: Option<ProtocolError>,
         usage: Option<Usage>,
     ) {
+        self.release_admission(handle).await;
         if handle.finished.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -763,6 +903,7 @@ impl Sidecar {
                 killed += 1;
             }
             self.kill_child(&handle).await;
+            self.release_admission(&handle).await;
         }
         killed
     }
@@ -989,9 +1130,60 @@ async fn put_admin_limits(State(sc): State<Shared>, Json(body): Json<LimitsBody>
     ok_json(limits)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn auth_allows(config: &Config, headers: &HeaderMap) -> bool {
+    let Some(auth) = config.auth.as_ref() else {
+        return true;
+    };
+    if auth.bearer_tokens.is_empty() {
+        return true;
+    }
+    let Some(token) = bearer_token(headers) else {
+        return false;
+    };
+    auth.bearer_tokens
+        .iter()
+        .any(|allowed| constant_time_eq(allowed.as_bytes(), token.as_bytes()))
+}
+
+async fn auth_middleware(State(sc): State<Shared>, request: Request, next: Next) -> Response {
+    // /healthz 始终公开；其余 /v1/*（含 admin）在配置 auth.bearer_tokens 后要求 Bearer。
+    if request.uri().path() == "/healthz" || auth_allows(&sc.config, request.headers()) {
+        next.run(request).await
+    } else {
+        let mut resp = err_response(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "缺少或无效的 Bearer token",
+        );
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        resp
+    }
+}
+
 /// 组装 HTTP 路由。
 pub fn router(state: Shared) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/v1/runs", post(post_runs))
         .route("/v1/runs/:run_id", get(get_run))
         .route("/v1/runs/:run_id/callbacks", post(post_callbacks))
@@ -1002,6 +1194,11 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/admin/runs", get(get_admin_runs))
         .route("/v1/admin/runs/:run_id/kill", post(post_admin_kill))
         .route("/v1/admin/limits", put(put_admin_limits))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    protected
         .route("/healthz", get(|| async { Json(json!({"ok": true})) }))
         .with_state(state)
 }
@@ -1043,6 +1240,7 @@ mod tests {
                 base_url: Some("PI_BASE_URL".to_string()),
                 token: Some("PI_API_KEY".to_string()),
             }),
+            instruction_arg: false,
         }
     }
 
@@ -1085,6 +1283,7 @@ mod tests {
             command: vec!["pi".to_string()],
             parser: "pi".to_string(),
             model_env: None,
+            instruction_arg: false,
         };
         let runtime = runtime_with(
             Some("gpt-4o-mini"),
@@ -1131,5 +1330,117 @@ mod tests {
             "接入点没进环境：{text}"
         );
         assert!(text.contains("tok-123"), "令牌没进环境：{text}");
+    }
+}
+
+#[cfg(test)]
+mod generic_config_tests {
+    use super::*;
+
+    #[test]
+    fn auth_is_optional_and_accepts_configured_bearer() {
+        let no_auth: Config = serde_json::from_str(
+            r#"{"platform":{"callback_url":"http://127.0.0.1:1/cb"},"engines":{}}"#,
+        )
+        .unwrap();
+        assert!(auth_allows(&no_auth, &HeaderMap::new()));
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"platform":{"callback_url":"http://127.0.0.1:1/cb"},"engines":{},"auth":{"bearer_tokens":["s3cr3t"]}}"#,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(!auth_allows(&cfg, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(auth_allows(&cfg, &headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!auth_allows(&cfg, &headers));
+    }
+
+    #[test]
+    fn admission_enforces_total_and_per_engine_limits() {
+        let limits = Limits {
+            concurrency_total: 2,
+            concurrency_per_engine: 1,
+            timeout_seconds: 60,
+        };
+        let mut admission = Admission::default();
+        assert!(admission.admit("pi", &limits));
+        assert!(
+            !admission.admit("pi", &limits),
+            "per-engine limit must reject"
+        );
+        assert!(admission.admit("codex", &limits));
+        assert!(
+            !admission.admit("claude", &limits),
+            "total limit must reject"
+        );
+        admission.release("pi");
+        assert!(admission.admit("pi", &limits));
+        admission.release("codex");
+        admission.release("pi");
+        assert_eq!(admission.total, 0);
+        assert!(admission.by_engine.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod instruction_arg_tests {
+    use super::*;
+
+    fn step() -> StepSpec {
+        serde_json::from_value(json!({
+            "stageId": "s1",
+            "stepId": "p1",
+            "stepRunId": "sr1",
+            "instruction": "fix bug",
+            "input": {"path": "a.rs"},
+            "tools": [],
+            "outputSchema": {}
+        }))
+        .unwrap()
+    }
+
+    fn engine(command: &[&str], instruction_arg: bool) -> EngineConfig {
+        EngineConfig {
+            command: command.iter().map(|s| s.to_string()).collect(),
+            parser: "generic".into(),
+            model_env: None,
+            instruction_arg,
+        }
+    }
+
+    #[test]
+    fn placeholders_are_substituted() {
+        let cfg = engine(
+            &[
+                "pi",
+                "-p",
+                "{{instruction}}",
+                "--input",
+                "{{input}}",
+                "{{stepRunId}}",
+            ],
+            false,
+        );
+        let args = engine_command_args(&cfg, &step(), "sess-1");
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[1], "fix bug");
+        assert_eq!(args[4], "sr1");
+    }
+
+    #[test]
+    fn instruction_arg_appends_and_legacy_does_not_inject() {
+        let step = step();
+        let with_arg = engine_command_args(&engine(&["codex", "exec", "--json"], true), &step, "s");
+        assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
+        let legacy = engine_command_args(&engine(&["fake_agent"], false), &step, "s");
+        assert!(legacy.is_empty());
     }
 }

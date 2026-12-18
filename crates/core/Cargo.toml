@@ -5,9 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# 可选：启用 HTTPS 回调客户端（ureq + rustls）。默认零新增依赖，保持最小构建。
+tls = ["dep:ureq"]
+
 [dependencies]
 agent-sidecar-contracts = { path = "../contracts" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }

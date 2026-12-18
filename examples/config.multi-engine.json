@@ -1,0 +1,31 @@
+{
+  "platform": { "callback_url": "http://127.0.0.1:8000/internal/callbacks" },
+  "engines": {
+    "pi": {
+      "command": ["pi", "-p", "--mode", "json", "--approve", "--no-session", "{{instruction}}"],
+      "parser": "pi",
+      "model_env": {
+        "model": "PI_MODEL",
+        "base_url": "PI_BASE_URL",
+        "token": "PI_API_KEY"
+      }
+    },
+    "codex": {
+      "command": ["codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "{{instruction}}"],
+      "parser": "codex",
+      "model_env": {
+        "model": "CODEX_MODEL",
+        "base_url": "CODEX_BASE_URL",
+        "token": "CODEX_API_KEY"
+      }
+    },
+    "claude": {
+      "command": ["claude", "-p", "{{instruction}}", "--output-format", "stream-json", "--verbose"],
+      "parser": "generic"
+    },
+    "gemini": {
+      "command": ["gemini", "-p", "{{instruction}}", "--output-format", "stream-json"],
+      "parser": "generic"
+    }
+  }
+}

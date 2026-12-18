@@ -50,7 +50,7 @@ target/release/agent-sidecar \
 
 刻意保持精简：**各 crate 的直接依赖只有** `tokio`（运行时/进程/网络）、`axum`（HTTP 服务）、`serde`/`serde_json`（JSON）、`thiserror`。（工作区 Cargo.toml 里另声明了 `tracing`/`tracing-subscriber`，但没有任何 crate 引用它们。）
 
-**没有引入**：HTTP 客户端库（手写最小实现）、时间库（手写 RFC3339）、UUID 库（手写 xorshift 混合）、Protobuf（协议面走 JSON）。
+**默认没有引入**：HTTP 客户端库（手写最小实现；仅 `tls` feature 可选引入 `ureq`）、时间库（手写 RFC3339）、UUID 库（手写 xorshift 混合）、Protobuf（协议面走 JSON）。
 
 > 依赖越少，**别的项目拿去用**时的冲突面越小——这是「可复用模块」的实际约束。
 
@@ -58,13 +58,16 @@ target/release/agent-sidecar \
 
 | 项 | 状态 |
 |---|---|
-| 平台回调走 HTTPS | **不支持**——手写客户端只做 `http://`；换 TLS 实现即可，接口不变 |
+| 平台回调走 HTTPS | 默认手写客户端只做 `http://`；`--features tls` 启用 `ureq + rustls` 支持 `https://` |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——见下节「多步推进」 |
 | 多步之间的引擎会话复用 | **未实现**——每步拉起**新**引擎进程（不续跑旧会话），engine 会话 id 变了就重新上报给平台；真正的会话续跑依赖引擎侧的 resume 能力 |
 | 断点续跑 | **后续里程碑**——无状态模型要求平台重派新 attempt |
 | 跨副本会话锁 | **后续里程碑**——需要共享 POSIX 存储与分布式锁 |
 | 契约类型 codegen | **已实现**——`crates/contracts/src/generated.rs` 由 `contracts/tools/gen-rust.py` 从 `contracts/spec/**` 生成（带 `DO NOT EDIT` 头），CI 用 `--check` 检测漂移；手写部分只剩 `lib.rs` 里的便捷构造与别名 |
-| 并发配额 | 已在 `/v1/admin/limits` 暴露，但**尚未真正参与调度**（只报不拦） |
+| 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（超限 429 + `Retry-After`、attempt 超时上限） |
+| 控制面鉴权 | 可选 `auth.bearer_tokens`（Bearer token，`/healthz` 公开）；默认关闭保持测试兼容 |
+| 引擎 instruction 注入 | 支持 `{{instruction}}` 等占位符 / `instruction_arg` / 环境变量；默认 `stdin=null`；新增 `generic` parser |
+| MCP 工具桥/`complete_step` 注入 | 未内置；当前依赖引擎/外部代理产生 `tool_call` 或输出 JSON |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——`generated.rs` 由生成器经 rustfmt 产出，rustfmt 版本漂移会让 `gen-rust.py --check` 误报漂移 |
 
 ## 多步推进（`StepAction.next` / `retry`）

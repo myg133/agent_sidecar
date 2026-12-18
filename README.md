@@ -87,6 +87,28 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
 
 ---
 
+## 通用能力（可选）
+
+- **控制面鉴权**：配置 `auth.bearer_tokens` 后，除 `/healthz` 外 `/v1/*`（含 `/v1/admin/*`）要求
+  `Authorization: Bearer <token>`；常量时间比较，返回 401 `UNAUTHORIZED`；不配置时保持本地/测试默认不鉴权。
+- **HTTPS 回调**：`cargo build --release --features tls` 启用可选 `ureq + rustls` 回调客户端，
+  支持 `https://` 平台回调；默认构建仍为手写 `http://` 最小客户端，不增加默认依赖。
+- **并发/超时限额**：`/v1/admin/limits` 的 `concurrencyTotal`、`concurrencyPerEngine`、
+  `timeoutSeconds` 现在**真正参与调度**——超并发返回 `429 TOO_MANY_RUNS` + `Retry-After: 1`；
+  timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
+- **万用引擎配置**：
+  - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`；
+  - 或配置 `"instruction_arg": true` 将 instruction 追加为最后参数；
+  - 引擎可通过环境变量 `AGENT_SIDECAR_INSTRUCTION` 等读取当前步骤上下文；
+  - 默认 `stdin=null`；新增 `generic`（别名 `jsonl`）parser 面向常见 stream-json 引擎（claude/cursor/gemini 等），
+    原有 `pi`/`codex` 严格 parser 保留；
+  - 多引擎示例见 [`examples/config.multi-engine.json`](examples/config.multi-engine.json)，
+    鉴权示例见 [`examples/config.auth.json`](examples/config.auth.json)。
+- **内置 MCP 工具桥/`complete_step` 注入**仍属于后续能力：当前工具调用需引擎/外部代理自行产生
+  `tool_call` 或按输出 JSON 交付；内置 MCP bridge 计划作为可选 feature 提供。
+
+---
+
 ## 协议（L1）
 
 | 面 | 方向 | 载体 |
@@ -141,19 +163,19 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 
 | 项 | 状态 |
 |---|---|
-| 平台回调走 HTTPS | 手写 HTTP/1.1 客户端只做 `http://`；换 TLS 实现即可，**接口不变** |
+| 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://` |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
 | 断点续跑 | 未实现——无状态模型要求平台重派新 attempt |
 | 跨副本会话锁 | 未实现——需要共享 POSIX 存储与分布式锁 |
 | agent 会话目录 | 需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
-| 并发配额 | `/v1/admin/limits` 已暴露，但**尚未真正参与调度**（只报不拦） |
+| 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |
 | Rust 工具链版本 | CI 钉在 **1.96.0**——生成物要过 rustfmt，版本漂移会让 `gen-rust.py --check` 误报漂移 |
 
 ---
 
 ## 设计取舍
 
-- **依赖刻意精简**（只有 tokio / axum / serde / serde_json / thiserror）：最小 HTTP 客户端、RFC3339 时间、xorshift ID 全部手写——**依赖越少，别的项目拿去用时冲突面越小**。
+- **依赖刻意精简**（默认只有 tokio / axum / serde / serde_json / thiserror）：最小 HTTP 客户端、RFC3339 时间、xorshift ID 全部手写——**依赖越少，别的项目拿去用时冲突面越小**。HTTPS 是可选 `tls` feature（`ureq + rustls`），默认构建不引入。
 - **core 零 IO**：协议语义可被穷举单测，且未来任何语言都能照着重写一份。
 - **无状态不等于无责任**：退出时必须杀光所有 run；崩溃后靠 `run.json` 扫盘回收孤儿。
 - **两个实现互为平替证明**：只有当两套独立实现通过同一套用例，契约才是可实现的，而不是某一版实现的内部约定。

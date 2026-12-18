@@ -16,30 +16,45 @@ use tokio::net::TcpStream;
 /// 解析后的 URL。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Url {
+    pub scheme: String,
     pub host: String,
     pub port: u16,
     pub path: String,
 }
 
 pub fn parse_url(raw: &str) -> Result<Url, String> {
-    let rest = raw
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("仅支持 http://，收到: {raw}"))?;
+    let (scheme_raw, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| format!("URL 缺少 scheme: {raw}"))?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" => {}
+        // 未开启 tls feature 时保持旧的严格行为：只接受 http://
+        "https" if cfg!(feature = "tls") => {}
+        "https" => {
+            return Err(format!(
+            "仅支持 http://；HTTPS 需启用 `tls` feature（cargo build --features tls），收到: {raw}"
+        ))
+        }
+        other => return Err(format!("仅支持 http/https，收到 scheme={other}: {raw}")),
+    }
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (
             h.to_string(),
             p.parse::<u16>().map_err(|_| format!("端口非法: {p}"))?,
         ),
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), default_port),
     };
     if host.is_empty() {
         return Err("URL 缺少 host".to_string());
     }
     Ok(Url {
+        scheme,
         host,
         port,
         path: path.to_string(),
@@ -98,6 +113,43 @@ impl PlatformClient {
     }
 
     async fn post_once(&self, body: &str) -> Result<HttpResponse, String> {
+        if self.url.scheme == "https" {
+            #[cfg(feature = "tls")]
+            {
+                let url = format!(
+                    "https://{}:{}{}",
+                    self.url.host, self.url.port, self.url.path
+                );
+                let timeout = self.timeout;
+                let body = body.to_string();
+                return tokio::task::spawn_blocking(move || {
+                    let agent = ureq::Agent::config_builder()
+                        .http_status_as_error(false)
+                        .timeout_global(Some(timeout))
+                        .build()
+                        .new_agent();
+                    let mut resp = agent
+                        .post(&url)
+                        .header("Content-Type", "application/json")
+                        .send(body.as_str())
+                        .map_err(|e| format!("HTTPS 回调失败: {e}"))?;
+                    let status = resp.status().as_u16();
+                    let body = resp
+                        .body_mut()
+                        .read_to_string()
+                        .map_err(|e| format!("读取 HTTPS 响应失败: {e}"))?;
+                    Ok(HttpResponse { status, body })
+                })
+                .await
+                .map_err(|e| format!("HTTPS 回调任务失败: {e}"))?;
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                return Err(
+                    "HTTPS 回调需要启用 `tls` feature（cargo build --features tls）".to_string(),
+                );
+            }
+        }
         let stream = tokio::time::timeout(
             self.timeout,
             TcpStream::connect((self.url.host.as_str(), self.url.port)),
@@ -208,8 +260,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_http() {
-        assert!(parse_url("https://x/y").is_err());
+    fn https_follows_tls_feature() {
+        #[cfg(feature = "tls")]
+        {
+            let url = parse_url("https://x/y").unwrap();
+            assert_eq!(url.scheme, "https");
+            assert_eq!(url.port, 443);
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            assert!(parse_url("https://x/y").is_err());
+        }
+        assert!(parse_url("ftp://x/y").is_err());
     }
 
     #[test]
