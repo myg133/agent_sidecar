@@ -21,7 +21,9 @@ use std::time::Duration;
 use agent_sidecar_contracts::*;
 use agent_sidecar_core::platform_client::{HttpResponse, PlatformClient};
 use agent_sidecar_core::{ids, time, EventFactory};
-use agent_sidecar_lifecycle::{process_start_marker, RunDirs, RunRecord, SessionLock, WorkRoot};
+use agent_sidecar_lifecycle::{
+    process_start_marker, RunDirs, RunRecord, SessionLock, SessionRecord, WorkRoot,
+};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -762,6 +764,31 @@ impl Sidecar {
         let deadline = handle.effective_deadline_unix;
         let started = handle.started_unix;
 
+        // 续跑历史校验（session 级恢复）：平台下发了 agentSessionId，但会话目录没有匹配的
+        // 历史记录（session.json）→ 上报 SESSION_HISTORY_UNAVAILABLE，由平台决定是否改用
+        // 全新上下文重派（events.md §6）。
+        if let Some(want) = handle.runtime.agent_session_id.as_deref() {
+            let matched = self
+                .work_root
+                .read_session_record(&handle.session_dir)
+                .and_then(|r| r.agent_session_id)
+                .map(|sid| sid == want)
+                .unwrap_or(false);
+            if !matched {
+                self.settle(
+                    &handle,
+                    "failed",
+                    Some(ProtocolError::new(
+                        "SESSION_HISTORY_UNAVAILABLE",
+                        format!("会话历史缺失或与 agentSessionId 不匹配: {want}"),
+                    )),
+                    None,
+                )
+                .await;
+                return;
+            }
+        }
+
         // 心跳：整个 attempt 一条线程（步骤换了，心跳里的 stepRunId 跟着换）
         Self::spawn_heartbeat(&self, &handle);
 
@@ -1015,6 +1042,15 @@ impl Sidecar {
                 let already = handle.agent_session_id.read().await.as_deref() == Some(sid);
                 if !already {
                     *handle.agent_session_id.write().await = Some(sid.to_string());
+                    // 记录会话历史（session.json）：续跑前据此校验 SESSION_HISTORY_UNAVAILABLE
+                    let _ = self.work_root.write_session_record(
+                        &handle.session_dir,
+                        &SessionRecord {
+                            agent_session_id: Some(sid.to_string()),
+                            run_id: Some(handle.run_id.clone()),
+                            attempt_id: Some(handle.attempt_id.clone()),
+                        },
+                    );
                     let mut ev = handle.factory().await.event(EventKind::Turn);
                     ev.engine = Some(handle.runtime.engine.clone());
                     ev.agent_session_id = Some(sid.to_string());

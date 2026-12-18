@@ -105,6 +105,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `IDEMPOTENCY_CONFLICT` | 409 | 同一幂等键收到不同请求体 | 停止，按新键重派 |
 | `STALE_ATTEMPT` | 409 | 执行已失效 | 收尾并回报 `settled` |
 | `STALE_SESSION` | 409 | 会话锁被他人持有 | 收尾 |
+| `SESSION_HISTORY_UNAVAILABLE` | —（`settled.error.code`） | 续跑时平台下发了 `runtime.agentSessionId`，但会话目录缺匹配的历史记录（`sessions/<sessionId>/session.json`） | 平台据已保存的 step 输入与 revision 决定改用全新上下文重派 |
 | `UNSUPPORTED_VERSION` | 422 | 协议版本不支持 | 换兼容实例重试 |
 | `INVALID_PAYLOAD` | 422 | 信封或消息结构无效 | 停止，按协议错误处理 |
 | `AI_OUTPUT_INVALID` | 422 | 引擎未产出合法结构 | 平台裁决重试或失败 |
@@ -121,7 +122,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 
 | 层级 | 场景 | 语义 |
 |---|---|---|
-| attempt 级 | 进程中断 | 平台持久化 attempt/租约/首步/派发意图；按平台记录恢复。下一步已提交 → 从该步开始；当前步只提交过若干批次 → 从该步**最新已接收 revision** 开始。创建**新 `attemptId`、新 `stepRunId`、新模型令牌**，已确认的步骤无需重跑。续跑时平台把持久化的引擎会话绑定作为可选字段 `runtime.agentSessionId` 下发，sidecar 按引擎配置的 `resume_args` / 环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID` 注入引擎（首次执行不发）。 |
+| attempt 级 | 进程中断 | 平台持久化 attempt/租约/首步/派发意图；按平台记录恢复。下一步已提交 → 从该步开始；当前步只提交过若干批次 → 从该步**最新已接收 revision** 开始。创建**新 `attemptId`、新 `stepRunId`、新模型令牌**，已确认的步骤无需重跑。**revision 是平台侧日志概念**：sidecar 无 revision 状态，平台按最新已接收 revision 组好下一步/输入后重派新 attempt（`next` 步骤或新首步），sidecar 只执行平台给的 `step`。续跑时平台把持久化的引擎会话绑定作为可选字段 `runtime.agentSessionId` 下发，sidecar 按引擎配置的 `resume_args` / 环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID` 注入引擎（首次执行不发）；若会话目录缺少匹配的历史记录（`session.json`），sidecar 以 `settled{failed, error.code=SESSION_HISTORY_UNAVAILABLE}` 上报，由平台决定是否改用全新上下文重派。 |
 | callback 级 | 响应丢失 | 同一步完成回执丢失 → **重送原 `callbackId`**，平台重放已提交的决定。 |
 | session 级 | 会话不可用 | `sessionId` 跨步共用 → 恢复时必须能访问原会话目录（共享 `work_root` 的 `sessions/<sessionId>/`）。分配新副本需共享会话存储 + 跨副本互斥，或先证明原执行已退出再转移归属。**跨副本互斥**：sidecar 在共享 `work_root` 的 `.session_locks/` 上以 OS 文件锁（flock/LockFileEx）保证同一 `sessionId` 同时只有一个活跃 attempt；抢锁失败返回 `409 STALE_SESSION`；终态/`suspend`/取消先释放锁再发 `settled`；进程崩溃时锁随文件描述符关闭自动释放。历史缺失时上报 `SESSION_HISTORY_UNAVAILABLE`，由平台据已保存的步骤输入与 revision 决定是否允许用全新上下文恢复。 |
 

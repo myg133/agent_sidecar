@@ -193,7 +193,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 75/75、Python 参考实现 75/75。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 76/76、Python 参考实现 76/76。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -204,7 +204,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 |---|---|
 | 平台回调走 HTTPS | 默认手写 HTTP/1.1 客户端只做 `http://`；启用 `--features tls` 可支持 `https://`（私有 CA 用 `platform.callback_ca_cert`）；CI conformance 以 `--features tls` 构建并跑 HTTPS 用例 |
 | 多步推进（`StepAction.next` / `retry`） | **已实现**——平台回执带回下一步定义就继续跑（同一 session/attempt，新的 `stepRunId`）；没带定义就**显式失败**，不谎报完成 |
-| 断点续跑 | **部分实现**——平台重派新 attempt 并下发 `runtime.agentSessionId` 时，sidecar 按引擎 `resume_args`/环境变量恢复引擎会话（会话映射仍由平台持久化）；revision 级续跑与共享存储下的会话目录转移仍待 |
+| 断点续跑 | **平台侧为主 + sidecar 能力已备**：平台按已接收 revision 组好下一步/输入后重派新 attempt；sidecar 支持 `runtime.agentSessionId` + `resume_args` 恢复引擎会话、按共享 `sessions/<sessionId>/session.json` 校验历史（缺失则 `SESSION_HISTORY_UNAVAILABLE`）。revision 状态与日志在平台侧，sidecar 不持 revision |
 | 跨副本会话锁 | **已实现**——共享 `work_root` 上的 OS 文件锁（`.session_locks/`），冲突 409 `STALE_SESSION`；`STALE_SESSION` 语义见契约 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |

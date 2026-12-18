@@ -446,6 +446,32 @@ class Sidecar:
             return None
         return fd
 
+    def _write_session_record(self, session_dir: str | None, agent_session_id: str, run: "Run") -> None:
+        if not session_dir:
+            return
+        try:
+            Path(session_dir, "session.json").write_text(
+                json.dumps(
+                    {
+                        "agentSessionId": agent_session_id,
+                        "runId": run.run_id,
+                        "attemptId": run.attempt_id,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _read_session_record(self, session_dir: str | None) -> dict | None:
+        if not session_dir:
+            return None
+        try:
+            return json.loads(Path(session_dir, "session.json").read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
     def _rollback_accepted(self, attempt_id: str) -> None:
         self.accepted.pop(attempt_id, None)
         self.attempt_bodies.pop(attempt_id, None)
@@ -564,6 +590,22 @@ class Sidecar:
         budget = float(run.runtime.get("budgetSeconds") or 30)
         started = time.time()
 
+        # 续跑历史校验：平台下发了 agentSessionId 但会话目录无匹配 session.json
+        # → SESSION_HISTORY_UNAVAILABLE（由平台决定是否改用全新上下文重派）
+        want_sid = run.runtime.get("agentSessionId")
+        if want_sid:
+            rec = self._read_session_record(run.session_dir)
+            if not rec or rec.get("agentSessionId") != want_sid:
+                self._settle(
+                    run,
+                    "failed",
+                    err(
+                        "SESSION_HISTORY_UNAVAILABLE",
+                        f"会话历史缺失或与 agentSessionId 不匹配: {want_sid}",
+                    ),
+                )
+                return
+
         # 看门狗：预算与截止时间必须独立于「引擎是否还在吐字」而生效——
         # hang 模式下引擎永不输出，检查写在读行循环里就永远不会触发。
         def watchdog() -> None:
@@ -678,6 +720,7 @@ class Sidecar:
                 # （多步时每步是新引擎进程 → 会话 id 会变 → 变了就重新上报）
                 if parser.agent_session_id and run.bound_session_id != parser.agent_session_id:
                     run.bound_session_id = parser.agent_session_id
+                    self._write_session_record(run.session_dir, parser.agent_session_id, run)
                     self._emit(run, "turn", {"engine": run.runtime.get("engine"), "agentSessionId": parser.agent_session_id})
                 for ev in events:
                     if ev["type"] == "text":

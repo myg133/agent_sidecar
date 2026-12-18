@@ -27,6 +27,17 @@ pub struct RunRecord {
     pub start_marker: Option<u64>,
 }
 
+/// 会话目录里的历史记录（`session.json`）：最近一次已上报的引擎会话绑定。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecord {
+    #[serde(rename = "agentSessionId", default)]
+    pub agent_session_id: Option<String>,
+    #[serde(rename = "runId", default)]
+    pub run_id: Option<String>,
+    #[serde(rename = "attemptId", default)]
+    pub attempt_id: Option<String>,
+}
+
 /// 进程启动标记：同 PID 不同次启动取值不同。
 ///
 /// Linux 从 `/proc/<pid>/stat` 的第 22 个字段（starttime，单位 clock tick）读取；
@@ -299,6 +310,24 @@ impl WorkRoot {
     /// 删除存活记录（正常退出）。
     pub fn clear_record(&self, dir: &Path) {
         let _ = fs::remove_file(dir.join("run.json"));
+    }
+
+    /// 写入会话历史记录（`<session_dir>/session.json`）。
+    pub fn write_session_record(
+        &self,
+        session_dir: &Path,
+        record: &SessionRecord,
+    ) -> std::io::Result<()> {
+        fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec_pretty(record)?,
+        )
+    }
+
+    /// 读取会话历史记录；不存在/损坏返回 None。
+    pub fn read_session_record(&self, session_dir: &Path) -> Option<SessionRecord> {
+        let raw = fs::read(session_dir.join("session.json")).ok()?;
+        serde_json::from_slice(&raw).ok()
     }
 
     /// 清理超过给定年龄的 **run 目录**（可选运维能力，默认不启用）。

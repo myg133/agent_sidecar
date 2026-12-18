@@ -77,3 +77,35 @@ def test_empty_agent_session_id_rejected(client):
     resp = client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}", runtime=runtime)
     assert resp.status_code == 422, resp.text
     assert resp.json()["error"]["code"] == "INVALID_PAYLOAD"
+
+
+def test_resume_with_missing_history_reports_session_history_unavailable(sidecar, platform):
+    """平台下发 agentSessionId 但会话目录没有匹配历史 → failed{SESSION_HISTORY_UNAVAILABLE}。
+
+    由平台据此决定是否改用全新上下文重派（events.md §6 session 级恢复）。
+    """
+    client = sidecar.start(
+        mode="normal",
+        fmt="pi",
+        resume_args=["--resume-from", "{{agentSessionId}}"],
+    )
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        session_id = f"ses_{uuid.uuid4().hex[:8]}"
+        runtime = {
+            "engine": "fake",
+            "budgetSeconds": 30,
+            "heartbeatIntervalSeconds": 5,
+            "deadlineAt": _iso(time.time() + 30),
+            "agentSessionId": "as_never_seen",
+        }
+        assert client.dispatch(run_id, f"att_{run_id}", session_id, runtime=runtime).status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "failed", settled
+        assert settled.get("error", {}).get("code") == "SESSION_HISTORY_UNAVAILABLE", settled
+    finally:
+        client.close()
