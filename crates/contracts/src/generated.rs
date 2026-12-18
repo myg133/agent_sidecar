@@ -693,6 +693,7 @@ pub struct RunRequestAgent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRequest {
+    /// 平台声明的协议版本；sidecar 同时受理 v1 与 v2（兼容旧平台）。
     #[serde(rename = "protocolVersion")]
     pub protocol_version: u32,
     #[serde(rename = "runId")]
@@ -716,6 +717,7 @@ pub struct RunRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcceptReceipt {
+    /// sidecar 当前协议版本（当前实现回 2）；v1 平台兼容受理。
     #[serde(rename = "protocolVersion")]
     pub protocol_version: u32,
     #[serde(rename = "runId")]

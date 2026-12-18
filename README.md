@@ -153,7 +153,7 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
 | 面 | 方向 | 载体 |
 |---|---|---|
 | 受理 | 平台 → sidecar | `POST /v1/runs` → 202 |
-| 回调 | sidecar ⇄ platform | `POST /v1/runs/{runId}/callbacks` |
+| 回调 | sidecar → platform | 事件 POST 到平台配置的 `platform.callback_url`（路径约定见契约 `postCallback`）；平台回执走同一 HTTP 响应体 |
 | 心跳 | sidecar → platform | `POST /v1/runs/{runId}/heartbeat` |
 | 取消 | platform → sidecar | `POST /v1/runs/{runId}/cancel` |
 | 能力自描述 | platform → sidecar | `GET /v1/capabilities` |
@@ -193,7 +193,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 76/76、Python 参考实现 76/76。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 78/78、Python 参考实现 78/78。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---

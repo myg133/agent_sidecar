@@ -30,8 +30,9 @@
 | `turn` | sidecar → 平台 | 回调 / SSE | `callbackId` | —（流式） |
 | `step_completed` | sidecar → 平台 | 回调 / SSE | `callbackId` | `StepAction` |
 | `tool_call` | sidecar → 平台 | 回调 / SSE | `callbackId` | `tool_result` |
-| `tool_result` | 平台 → sidecar | 回执 | — | — |
-| `heartbeat` | sidecar → 平台 | `POST /v1/runs/{runId}/heartbeat` | — | `HeartbeatReceipt` |
+| `tool_result` | 平台 → sidecar | `tool_call` 的 HTTP 响应体（回执，非独立回调事件） | — | — |
+| `heartbeat` | sidecar → 平台 | 回调事件（POST 到平台 `callback_url`） | — | `HeartbeatReceipt` |
+| `heartbeat` | 平台 → sidecar | `POST /v1/runs/{runId}/heartbeat`（sidecar 提供） | — | `HeartbeatReceipt` |
 | `settled` | sidecar → 平台 | 回调 / SSE | — | `ack` |
 | `audit` | sidecar → 平台 | 回调 | — | `ack` |
 
@@ -94,6 +95,10 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 
 `suspended` 表示平台已登记等待条件：sidecar 已清理并释放会话锁，run 保持可恢复。
 
+> 实现说明：`RunView.status` 使用契约枚举 `dispatching / running / settling / waiting /
+> succeeded / failed / cancelled`；sidecar 当前可省略 `settling`（由 `running` 直接到终态），
+> `waiting` 对应 settle 的 `suspended`（可恢复）。
+
 ---
 
 ## 5. 错误码
@@ -108,13 +113,31 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `SESSION_HISTORY_UNAVAILABLE` | —（`settled.error.code`） | 续跑时平台下发了 `runtime.agentSessionId`，但会话目录缺匹配的历史记录（`sessions/<sessionId>/session.json`） | 平台据已保存的 step 输入与 revision 决定改用全新上下文重派 |
 | `UNSUPPORTED_VERSION` | 422 | 协议版本不支持 | 换兼容实例重试 |
 | `INVALID_PAYLOAD` | 422 | 信封或消息结构无效 | 停止，按协议错误处理 |
-| `AI_OUTPUT_INVALID` | 422 | 引擎未产出合法结构 | 平台裁决重试或失败 |
+| `AGENT_OUTPUT_INVALID` | —（`settled.error.code`） | 引擎输出不合法（JSONL 解析失败 / 未给出结束标志 / 读输出失败） | 平台裁决重试或失败 |
 | `STEP_NEXT_UNSUPPORTED` | 422 | 平台回 `next` 但没带下一步定义 | 停止（平台补定义后重派） |
 | `STEP_RETRY_MISSING_STEP` | 422 | 平台回 `retry` 但没带步骤定义 | 停止（平台补定义后重派） |
 | `STEP_RUN_ID_REUSED` | 422 | 下一步复用了旧 `stepRunId` | 停止（平台换新 id 后重派） |
 | `STEP_SPEC_INVALID` | 422 | 下一步定义不符合 `StepSpec` | 停止（平台修定义后重派） |
 | `TOOL_RETRYABLE` | 200 | 工具可修正错误 | 修正后新逻辑调用 |
+| `TOO_MANY_RUNS` | 429 | 并发配额已满（`/v1/admin/limits`） | 带 `Retry-After` 重试 |
 | 限流 / 上游 | 429 / 5xx | 暂时不可用 | **在截止时间内有界退避**，沿用同一 `callbackId` 与请求体；已发出但结果未知的写调用优先**重放取回回执** |
+| `WORKDIR_FAILED` / `SESSION_DIR_FAILED` / `SESSION_LOCK_FAILED` | 500 | sidecar 准备目录或会话锁失败 | 按基础设施错误处理，可重派 |
+
+### 5.1 `settled.error.code` 运行期错误码（sidecar 实现会发出的）
+
+| 码 | 语义 | 平台动作 |
+|---|---|---|
+| `TIMEOUT` | 超出 `Runtime.deadlineAt` / `budgetSeconds` / 超时上限 | 平台裁决重试或失败 |
+| `AGENT_EXIT_NONZERO` | 引擎非零退出（消息含退出码与 stderr 尾部） | 平台裁决重试或失败 |
+| `AGENT_OUTPUT_INVALID` | 引擎输出不合法 / 未给出结束标志 | 平台裁决重试或失败 |
+| `ENGINE_SPAWN_FAILED` / `ENGINE_EXIT_UNKNOWN` | 引擎拉起失败 / 无法确认退出状态 | 平台裁决 |
+| `ENGINE_TOOL_BRIDGE_FAILED` | `tool_bridge=stdin` 回注 tool_result 失败 | 平台裁决 |
+| `UNKNOWN_PARSER` | 引擎配置的 parser 不存在 | 修配置后重派 |
+| `TOOL_NOT_DECLARED` / `TOOL_ARGS_FORBIDDEN` | 工具不在本步声明内 / 入参携带执行标识或回调地址 | 平台裁决 |
+| `PLATFORM_UNREACHABLE` | 回调平台失败（重试耗尽或 4xx） | 平台排查后重派 |
+| `STEP_FAILED` | 平台裁决该步骤失败（`StepAction.action=fail`） | 平台裁决 |
+| `SESSION_HISTORY_UNAVAILABLE` | 续跑下发 `agentSessionId` 但会话目录无匹配历史 | 平台决定是否用全新上下文重派 |
+| `STEP_NEXT_UNSUPPORTED` / `STEP_RETRY_MISSING_STEP` / `STEP_SPEC_INVALID` / `STEP_RUN_ID_REUSED` | 平台回执里的下一步定义缺失或不合法 | 平台补正后重派 |
 
 ---
 

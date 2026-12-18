@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 
 import pytest
 
 from conftest import pid_alive, run_view
-from harness import assert_event, wait_for
+from harness import _iso, assert_event, wait_for
 
 
 def _events_of(platform, run_id, kind):
@@ -417,5 +418,32 @@ def test_engine_usage_reported_in_step_settled_and_runview(sidecar, platform):
         settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
         assert settled.get("usage") == expected, settled
         wait_for(lambda: run_view(client, run_id).get("usage") == expected, timeout=5, what="RunView.usage")
+    finally:
+        client.close()
+
+
+def test_heartbeat_stop_command_cancels_run(sidecar, platform):
+    """平台在心跳回执里回 command=stop：sidecar 立即中止并收敛 settled{cancelled}。"""
+    platform.heartbeat_command = "stop"
+    client = sidecar.start(mode="hang", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        runtime = {
+            "engine": "fake",
+            "budgetSeconds": 30,
+            "heartbeatIntervalSeconds": 1,
+            "deadlineAt": _iso(time.time() + 30),
+        }
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}", runtime=runtime).status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=15,
+        )
+        evt = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert evt["runtimeStatus"] == "cancelled", evt
+        # 已结束的 run：平台→sidecar 心跳端点应返回 409 STALE_ATTEMPT
+        hb = client.heartbeat(run_id, {})
+        assert hb.status_code == 409, hb.text
+        assert hb.json()["error"]["code"] == "STALE_ATTEMPT"
     finally:
         client.close()

@@ -350,11 +350,11 @@ class ContractClient:
     def dispatch_run(self, body: dict) -> httpx.Response:
         return self._client.post("/v1/runs", json=body)
 
-    def callbacks(self, run_id: str, body: dict) -> httpx.Response:
-        return self._client.post(f"/v1/runs/{run_id}/callbacks", json=body)
-
     def cancel(self, run_id: str) -> httpx.Response:
         return self._client.post(f"/v1/runs/{run_id}/cancel")
+
+    def heartbeat(self, run_id: str, body: dict | None = None) -> httpx.Response:
+        return self._client.post(f"/v1/runs/{run_id}/heartbeat", json=body or {})
 
     def capabilities(self) -> httpx.Response:
         return self._client.get("/v1/capabilities")

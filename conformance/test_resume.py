@@ -109,3 +109,54 @@ def test_resume_with_missing_history_reports_session_history_unavailable(sidecar
         assert settled.get("error", {}).get("code") == "SESSION_HISTORY_UNAVAILABLE", settled
     finally:
         client.close()
+
+
+def test_suspended_run_resumes_with_same_engine_session(sidecar, platform):
+    """suspend → settled{suspended}（锁释放、会话历史保留）→ 新 attempt 带 agentSessionId 恢复成功。"""
+    platform.step_action = "suspend"
+    client = sidecar.start(
+        mode="normal",
+        fmt="pi",
+        resume_args=["--resume-from", "{{agentSessionId}}"],
+    )
+    try:
+        session_id = f"ses_{uuid.uuid4().hex[:8]}"
+        run1 = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run1, f"att_{run1}", session_id).status_code == 202
+        msgs1 = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run1 for m in ms),
+            timeout=20,
+        )
+        settled1 = [m for m in msgs1 if m.get("kind") == "settled" and m.get("runId") == run1][0]
+        assert settled1["runtimeStatus"] == "suspended", settled1
+        turns1 = [
+            m for m in msgs1
+            if m.get("kind") == "turn" and m.get("runId") == run1 and m.get("agentSessionId")
+        ]
+        assert turns1, "suspend 前应已上报 agentSessionId 绑定"
+        sid1 = turns1[0]["agentSessionId"]
+
+        # 平台登记恢复：新 attempt（新 runId/attemptId，同 sessionId）带持久化的 agentSessionId
+        platform.step_action = "finish"
+        run2 = f"run_{uuid.uuid4().hex[:8]}"
+        runtime = {
+            "engine": "fake",
+            "budgetSeconds": 30,
+            "heartbeatIntervalSeconds": 5,
+            "deadlineAt": _iso(time.time() + 30),
+            "agentSessionId": sid1,
+        }
+        assert client.dispatch(run2, f"att_{run2}", session_id, runtime=runtime).status_code == 202
+        msgs2 = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run2 for m in ms),
+            timeout=20,
+        )
+        settled2 = [m for m in msgs2 if m.get("kind") == "settled" and m.get("runId") == run2][0]
+        assert settled2["runtimeStatus"] == "completed", settled2
+        turns2 = [
+            m for m in msgs2
+            if m.get("kind") == "turn" and m.get("runId") == run2 and m.get("agentSessionId")
+        ]
+        assert turns2 and turns2[0]["agentSessionId"] == sid1, "恢复后的 attempt 应沿用同一引擎会话"
+    finally:
+        client.close()

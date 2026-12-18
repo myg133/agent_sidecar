@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
-  title: Agent Sidecar · L1 控制面协议 v1
-  version: 1.0.0
+  title: Agent Sidecar · L1 控制面协议（protocolVersion 1 / 2）
+  version: 2.0.0
   description: |
     **sidecar 是被集成方，状态在平台侧。** 本文件描述平台（客户端）⇄ sidecar（服务端）之间的控制面。
 
@@ -65,9 +65,10 @@ paths:
                 $ref: '#/components/schemas/AcceptReceipt'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '409': { $ref: '#/components/responses/IdempotencyOrSessionConflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
 
   /v1/runs/{runId}:
     get:
@@ -79,7 +80,9 @@ paths:
         - name: attemptId
           in: query
           required: false
-          description: 指定 attempt；缺省返回最近一次
+          description: |
+            指定 attempt；缺省返回最近一次。本实例只跟踪最新 attempt：
+            指定的 attemptId 与当前不匹配时返回 404（旧 attempt 不在本实例）。
           schema: { type: string }
       responses:
         '200':
@@ -107,7 +110,9 @@ paths:
         同键异体返回 `409 IDEMPOTENCY_CONFLICT`。已提交的同键同体重送即使步骤已推进，也可取回原回执。
 
         **平台回执**：`tool_call` 的回执是 `tool_result`；`step_completed` 的回执是 `StepAction`；
-        `heartbeat` 的回执是 `HeartbeatReceipt`。
+        `heartbeat` 的回执是 `HeartbeatReceipt`。回执**走同一 HTTP 响应体**，`tool_result` 不由
+        sidecar 反向发事件；sidecar 也不提供本路径的入站端点（它是平台侧回调端点的形状，
+        由平台配置在 `platform.callback_url`）。
       parameters:
         - $ref: '#/components/parameters/RunId'
       requestBody:
@@ -156,6 +161,7 @@ paths:
               schema:
                 $ref: './events.schema.json#/$defs/HeartbeatReceipt'
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StaleAttempt' }
 
   /v1/runs/{runId}/cancel:
@@ -181,6 +187,7 @@ paths:
                 $ref: '#/components/schemas/AcceptReceipt'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StaleAttempt' }
 
   /v1/capabilities:
@@ -304,7 +311,10 @@ components:
       properties:
         protocolVersion:
           type: integer
-          const: 1
+          minimum: 1
+          maximum: 2
+          enum: [1, 2]
+          description: 平台声明的协议版本；sidecar 同时受理 v1 与 v2（兼容旧平台）。
         runId: { $ref: './envelope.schema.json#/$defs/Id' }
         attemptId:
           $ref: './envelope.schema.json#/$defs/Id'
@@ -328,7 +338,12 @@ components:
       required: [protocolVersion, runId, attemptId, status]
       additionalProperties: false
       properties:
-        protocolVersion: { type: integer, const: 1 }
+        protocolVersion:
+          type: integer
+          minimum: 1
+          maximum: 2
+          enum: [1, 2]
+          description: sidecar 当前协议版本（当前实现回 2）；v1 平台兼容受理。
         runId: { $ref: './envelope.schema.json#/$defs/Id' }
         attemptId: { $ref: './envelope.schema.json#/$defs/Id' }
         status: { const: accepted }
@@ -440,6 +455,13 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorBody' }
+    IdempotencyOrSessionConflict:
+      description: >-
+        409：同 attemptId 异体（IDEMPOTENCY_CONFLICT），或同一 sessionId 已有活跃 attempt
+        （STALE_SESSION，会话锁被他人持有）。调用方按 error.code 区分。
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
     IdempotencyConflict:
       description: 同一幂等键收到不同请求体
       content:
@@ -459,6 +481,12 @@ components:
           schema: { $ref: '#/components/schemas/ErrorBody' }
     TooManyRequests:
       description: 限流或上游暂时不可用；在截止时间内有界退避，沿用同一 callbackId 与请求体
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorBody' }
+    InternalError:
+      description: >-
+        sidecar 内部失败：WORKDIR_FAILED / SESSION_DIR_FAILED / SESSION_LOCK_FAILED（目录或会话锁准备失败）。
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorBody' }

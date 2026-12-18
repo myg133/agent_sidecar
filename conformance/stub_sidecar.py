@@ -275,8 +275,6 @@ class Run:
         self.bound_session_id: str | None = None  # 已上报给平台的 engine 会话 id
         self.timed_out = False
         self.lock = threading.Lock()
-        self.pending: dict[str, threading.Event] = {}
-        self.replies: dict[str, dict] = {}
         self.last_activity = time.time()
         self.started_at = now_iso()
         self.session_dir: str | None = None
@@ -286,24 +284,6 @@ class Run:
         self.session_lock_fd: int | None = None
         self.last_callback_id: str | None = None
         self.usage: dict | None = None
-
-    def await_reply(self, callback_id: str, timeout: float) -> dict | None:
-        ev = threading.Event()
-        with self.lock:
-            self.pending[callback_id] = ev
-            if callback_id in self.replies:
-                ev.set()
-        ok = ev.wait(timeout)
-        with self.lock:
-            self.pending.pop(callback_id, None)
-            return self.replies.get(callback_id) if ok else None
-
-    def deliver(self, callback_id: str, reply: dict) -> None:
-        with self.lock:
-            self.replies[callback_id] = reply
-            ev = self.pending.get(callback_id)
-        if ev:
-            ev.set()
 
 
 # ── sidecar 主体 ─────────────────────────────────────────────────────────
@@ -903,18 +883,6 @@ class Sidecar:
             self._emit(run, "settled", payload, settled=True)
 
     # ── 平台 → sidecar ──
-    def deliver_reply(self, run_id: str, body: dict) -> None:
-        run = self.runs.get(run_id)
-        if run is None:
-            return
-        cb = body.get("callbackId")
-        if cb:
-            run.deliver(cb, body)
-            # 入站回执表有界：无消费者时不得无限增长
-            with run.lock:
-                while len(run.replies) > 64:
-                    run.replies.pop(next(iter(run.replies)))
-
     def cancel(self, run_id: str) -> tuple[int, dict]:
         run = self.runs.get(run_id)
         if run is None:
@@ -1127,9 +1095,6 @@ class _Handler(BaseHTTPRequestHandler):
             status, payload = sc.dispatch(body)
             headers = {"Retry-After": "1"} if status == 429 else None
             self._send(status, payload, headers=headers)
-        elif parts[:2] == ["v1", "runs"] and len(parts) == 4 and parts[3] == "callbacks":
-            sc.deliver_reply(parts[2], body)
-            self._send(200, {"protocolVersion": PROTOCOL_VERSION, "callbackId": body.get("callbackId"), "ack": True})
         elif parts[:2] == ["v1", "runs"] and len(parts) == 4 and parts[3] == "cancel":
             status, payload = sc.cancel(parts[2])
             self._send(status, payload)

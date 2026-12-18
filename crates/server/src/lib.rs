@@ -217,7 +217,6 @@ pub struct RunHandle {
     pub session_dir: PathBuf,
     /// 持有的跨副本会话锁（settle 时先于 settled 释放）
     pub session_lock: Mutex<Option<SessionLock>>,
-    pub replies: Mutex<HashMap<String, Value>>,
     /// attempt 级累计用量（跨步骤累加；来自引擎 JSONL 的 usage）。
     pub usage: Mutex<Option<Usage>>,
     /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
@@ -723,7 +722,6 @@ impl Sidecar {
             dirs,
             session_dir,
             session_lock: Mutex::new(Some(session_lock)),
-            replies: Mutex::new(HashMap::new()),
             usage: Mutex::new(None),
             admission_released: AtomicBool::new(false),
             event_gate: Mutex::new(()),
@@ -1484,38 +1482,6 @@ async fn get_run(
     ok_json(view)
 }
 
-async fn post_callbacks(
-    State(sc): State<Shared>,
-    AxumPath(run_id): AxumPath<String>,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let Ok(Json(value)) = body else {
-        return err_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "INVALID_PAYLOAD",
-            "请求体不是合法 JSON",
-        );
-    };
-    if let Some(cb) = value.get("callbackId").and_then(Value::as_str) {
-        let handle = { sc.runs.read().await.get(&run_id).cloned() };
-        if let Some(handle) = handle {
-            let mut replies = handle.replies.lock().await;
-            replies.insert(cb.to_string(), value.clone());
-            // 入站回执表有界：无消费者时不得无限增长。
-            while replies.len() > 64 {
-                if let Some(first) = replies.keys().next().cloned() {
-                    replies.remove(&first);
-                }
-            }
-        }
-    }
-    ok_json(json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "callbackId": value.get("callbackId").cloned().unwrap_or(Value::Null),
-        "ack": true
-    }))
-}
-
 async fn post_heartbeat(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -> Response {
     let handle = { sc.runs.read().await.get(&run_id).cloned() };
     let Some(handle) = handle else {
@@ -1768,7 +1734,6 @@ pub fn router(state: Shared) -> Router {
     let protected = Router::new()
         .route("/v1/runs", post(post_runs))
         .route("/v1/runs/:run_id", get(get_run))
-        .route("/v1/runs/:run_id/callbacks", post(post_callbacks))
         .route("/v1/runs/:run_id/heartbeat", post(post_heartbeat))
         .route("/v1/runs/:run_id/cancel", post(post_cancel))
         .route("/v1/capabilities", get(get_capabilities))
