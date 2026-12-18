@@ -49,6 +49,20 @@ pub struct PlatformConfig {
     /// 出站 HTTPS 回调的自定义根证书路径（PEM，可选；仅 `tls` feature 下生效）。
     #[serde(rename = "callback_ca_cert", default)]
     pub callback_ca_cert: Option<String>,
+    /// `turn` 文本增量合并窗口（毫秒，默认 0 = 关闭，逐事件发）。
+    /// 窗口内合并连续的 `turn` 文本增量；契约明确客户端不得假设逐字粒度，默认行为不变。
+    #[serde(rename = "stream_coalesce_ms", default)]
+    pub stream_coalesce_ms: u64,
+    /// 合并缓冲最大字节数（默认 4096；达到立即 flush）。
+    #[serde(
+        rename = "stream_coalesce_max_bytes",
+        default = "default_coalesce_max_bytes"
+    )]
+    pub stream_coalesce_max_bytes: usize,
+}
+
+fn default_coalesce_max_bytes() -> usize {
+    4096
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -192,6 +206,7 @@ fn engine_command_args(
     agent_session_id: Option<&str>,
     model_id: Option<&str>,
     base_url: Option<&str>,
+    session_dir: Option<&str>,
 ) -> Vec<String> {
     let input = step
         .input
@@ -213,6 +228,7 @@ fn engine_command_args(
             .replace("{{agentSessionId}}", agent_session_id.unwrap_or(""))
             .replace("{{modelId}}", model_id)
             .replace("{{baseUrl}}", base_url)
+            .replace("{{sessionDir}}", session_dir.unwrap_or(""))
     };
     let mut args: Vec<String> = engine_cfg
         .command
@@ -508,6 +524,32 @@ impl Sidecar {
         }
         let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
         self.send_callback(kind, &event.to_string()).await
+    }
+
+    /// 发一条 turn 文本事件。
+    async fn emit_turn_text(self: &Shared, handle: &Arc<RunHandle>, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let mut e = handle.factory().await.event(EventKind::Turn);
+        e.text = Some(text);
+        let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
+        self.emit(handle, &payload).await;
+    }
+
+    /// 合并模式：flush 待发文本缓冲（顺序保持在调用点）。
+    async fn flush_turn_text(
+        self: &Shared,
+        handle: &Arc<RunHandle>,
+        pending: &mut String,
+        since: &mut Option<std::time::Instant>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let text = std::mem::take(pending);
+        *since = None;
+        self.emit_turn_text(handle, text).await;
     }
 
     /// 统一回调出口：计数 + 失败可观测（不记录事件正文，避免泄漏模型输出）。
@@ -950,6 +992,7 @@ impl Sidecar {
 
         let step_snapshot = handle.step.read().await.clone();
         let mut cmd = Command::new(&engine_cfg.command[0]);
+        let session_dir_str = handle.session_dir.to_string_lossy().into_owned();
         cmd.args(engine_command_args(
             engine_cfg,
             &step_snapshot,
@@ -957,6 +1000,7 @@ impl Sidecar {
             handle.runtime.agent_session_id.as_deref(),
             handle.runtime.model_id.as_deref(),
             handle.runtime.base_url.as_deref(),
+            Some(&session_dir_str),
         ));
         // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
@@ -1059,6 +1103,11 @@ impl Sidecar {
             });
         }
         let mut lines = BufReader::new(stdout).lines();
+        // 可选 turn 文本合并（默认关闭）：窗口内合并连续文本增量，保持顺序与其他事件语义。
+        let coalesce_ms = self.config.platform.stream_coalesce_ms;
+        let coalesce_max = self.config.platform.stream_coalesce_max_bytes.max(1);
+        let mut pending_text = String::new();
+        let mut pending_since: Option<std::time::Instant> = None;
 
         loop {
             if handle.cancel.load(Ordering::SeqCst) {
@@ -1070,10 +1119,24 @@ impl Sidecar {
                 return StepOutcome::Fail(ProtocolError::new("TIMEOUT", "执行超出预算或截止时间"));
             }
             let remaining = (deadline.min(started + budget) - now).max(1) as u64;
-            let next =
-                tokio::time::timeout(Duration::from_secs(remaining), lines.next_line()).await;
+            let wait = if coalesce_ms > 0 && !pending_text.is_empty() {
+                let elapsed = pending_since.map(|t| t.elapsed()).unwrap_or_default();
+                let until = Duration::from_millis(coalesce_ms)
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                until.min(Duration::from_secs(remaining))
+            } else {
+                Duration::from_secs(remaining)
+            };
+            let next = tokio::time::timeout(wait, lines.next_line()).await;
             let line = match next {
                 Err(_) => {
+                    if coalesce_ms > 0 && !pending_text.is_empty() {
+                        // 合并窗口到点：flush 后继续读（预算耗尽会在下一轮头部检查收敛 TIMEOUT）
+                        self.flush_turn_text(handle, &mut pending_text, &mut pending_since)
+                            .await;
+                        continue;
+                    }
                     // 读超时：引擎长时间无输出
                     self.kill_child(handle).await;
                     return StepOutcome::Fail(ProtocolError::new(
@@ -1113,6 +1176,8 @@ impl Sidecar {
             if let Some(sid) = parser.agent_session_id() {
                 let already = handle.agent_session_id.read().await.as_deref() == Some(sid);
                 if !already {
+                    self.flush_turn_text(handle, &mut pending_text, &mut pending_since)
+                        .await;
                     *handle.agent_session_id.write().await = Some(sid.to_string());
                     // 记录会话历史（session.json）：续跑前据此校验 SESSION_HISTORY_UNAVAILABLE
                     let _ = self.work_root.write_session_record(
@@ -1133,13 +1198,27 @@ impl Sidecar {
 
             for ev in events {
                 let agent_sidecar_core::EngineEvent::Text(text) = ev;
-                let mut e = handle.factory().await.event(EventKind::Turn);
-                e.text = Some(text);
-                let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                self.emit(handle, &payload).await;
+                if coalesce_ms == 0 {
+                    self.emit_turn_text(handle, text).await;
+                } else {
+                    if pending_text.is_empty() {
+                        pending_since = Some(std::time::Instant::now());
+                    }
+                    pending_text.push_str(&text);
+                    if pending_text.len() >= coalesce_max {
+                        self.flush_turn_text(handle, &mut pending_text, &mut pending_since)
+                            .await;
+                    }
+                }
             }
 
-            for tc in parser.take_tool_calls() {
+            let tool_calls = parser.take_tool_calls();
+            if !tool_calls.is_empty() {
+                // 工具调用前先 flush 已合并文本，保持「文本在 tool_call 之前」的顺序
+                self.flush_turn_text(handle, &mut pending_text, &mut pending_since)
+                    .await;
+            }
+            for tc in tool_calls {
                 // 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
                 let declared: Vec<String> = handle
                     .step
@@ -1229,7 +1308,9 @@ impl Sidecar {
             }
         }
 
-        // 步骤读循环结束 → 关掉引擎 stdin，让等待 EOF 的引擎可能退出。
+        // 步骤读循环结束 → flush 剩余合并文本；再关掉引擎 stdin。
+        self.flush_turn_text(handle, &mut pending_text, &mut pending_since)
+            .await;
         drop(engine_stdin);
 
         // 等待引擎退出
@@ -1298,12 +1379,19 @@ impl Sidecar {
         e.usage = step_usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
         let reply = self.emit(handle, &payload).await;
-
+        // fail-closed：step_completed 回执没拿到（投递失败 / 平台 4xx / 重试耗尽）→
+        // 绝不能当成 finish 谎报完成；按平台不可达显式失败。
+        let Some(reply) = reply else {
+            return StepOutcome::Fail(ProtocolError::new(
+                "PLATFORM_UNREACHABLE",
+                "step_completed 回调未拿到回执（投递失败或平台返回非 2xx）",
+            ));
+        };
         let action = reply
-            .as_ref()
-            .and_then(|r| r.json())
-            .and_then(|v| v.get("stepAction").cloned());
-        // 平台没给裁决 → 按 finish 收尾（既有语义）
+            .json()
+            .and_then(|v| v.get("stepAction").cloned())
+            .filter(|v| v.is_object());
+        // 2xx 回执但平台没给 stepAction → 按 finish 收尾（v1/旧平台兼容语义）
         let Some(action) = action else {
             return StepOutcome::Finish;
         };
@@ -2069,7 +2157,7 @@ mod instruction_arg_tests {
             ],
             false,
         );
-        let args = engine_command_args(&cfg, &step(), "sess-1", None, None, None);
+        let args = engine_command_args(&cfg, &step(), "sess-1", None, None, None, None);
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "fix bug");
         assert_eq!(args[4], "sr1");
@@ -2085,12 +2173,14 @@ mod instruction_arg_tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
         let legacy = engine_command_args(
             &engine(&["fake_agent"], false),
             &step,
             "s",
+            None,
             None,
             None,
             None,
@@ -2102,7 +2192,7 @@ mod instruction_arg_tests {
     fn instruction_arg_does_not_duplicate_placeholder() {
         // 同时配占位符与 instruction_arg=true：占位符已传过 instruction，不得再追加一次
         let cfg = engine(&["pi", "-p", "{{instruction}}"], true);
-        let args = engine_command_args(&cfg, &step(), "s", None, None, None);
+        let args = engine_command_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(args, vec!["-p".to_string(), "fix bug".to_string()]);
     }
 
@@ -2110,13 +2200,13 @@ mod instruction_arg_tests {
     fn resume_args_appended_only_with_agent_session_id() {
         let mut cfg = engine(&["pi", "--print"], false);
         cfg.resume_args = vec!["--session-id".into(), "{{agentSessionId}}".into()];
-        let first = engine_command_args(&cfg, &step(), "s", None, None, None);
+        let first = engine_command_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(
             first,
             vec!["--print".to_string()],
             "首次执行不得追加 resume_args"
         );
-        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"), None, None);
+        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"), None, None, None);
         assert_eq!(
             resumed,
             vec![
@@ -2173,13 +2263,39 @@ mod instruction_arg_tests {
             None,
             Some("gpt-x"),
             Some("https://gw.example/v1"),
+            None,
         );
         assert_eq!(args[1], "gpt-x");
         assert_eq!(args[3], "https://gw.example/v1");
         // 平台字段缺失 → 渲染为空串（不残留占位符字面量）
-        let empty = engine_command_args(&cfg, &step(), "s", None, None, None);
+        let empty = engine_command_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(empty[1], "");
         assert_eq!(empty[3], "");
+    }
+
+    #[test]
+    fn session_dir_placeholder_renders_for_multi_turn_engines() {
+        let cfg = engine(
+            &[
+                "pi",
+                "--session-dir",
+                "{{sessionDir}}",
+                "--id",
+                "{{sessionId}}",
+            ],
+            false,
+        );
+        let args = engine_command_args(
+            &cfg,
+            &step(),
+            "ses-1",
+            None,
+            None,
+            None,
+            Some("/w/sessions/ses-1"),
+        );
+        assert_eq!(args[1], "/w/sessions/ses-1");
+        assert_eq!(args[3], "ses-1");
     }
 
     #[test]

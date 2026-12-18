@@ -202,6 +202,7 @@ class PlatformStub:
         client_error_kind: str | None = None,
         client_error_remaining: int = 0,
         require_bearer: str | None = None,
+        omit_step_action: bool = False,
     ) -> None:
         self.messages: list[dict] = []
         self.receipts: dict[str, dict] = {}
@@ -221,6 +222,8 @@ class PlatformStub:
         # 若设置，回调必须带 Authorization: Bearer <require_bearer>，否则回 401
         self.require_bearer = require_bearer
         self.auth_failures = 0
+        # 2xx 回执但不带 stepAction（验证旧平台兼容的 Finish 语义）
+        self.omit_step_action = omit_step_action
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
         self._server.stub = self  # type: ignore[attr-defined]
@@ -278,6 +281,8 @@ class PlatformStub:
         if kind == "tool_call":
             return {**base, "result": self.tool_result}
         if kind == "step_completed":
+            if self.omit_step_action:
+                return {**base, "ack": True}
             # 逐步裁决队列（多步推进）：先出队，队列空了才回落到单一 action。
             # **调用方持有 self._lock**——这里不能再加锁（threading.Lock 不可重入）。
             action = (

@@ -95,6 +95,8 @@ def sidecar(platform, tmp_path):
             skip_if_no_tls: bool = False,
             model_env: dict[str, str] | None = None,
             model_source: str | None = None,
+            stream_coalesce_ms: int | None = None,
+            stream_coalesce_max_bytes: int | None = None,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
             platform_cfg: dict[str, Any] = {"callback_url": callback_url or platform.callback_url}
@@ -102,6 +104,10 @@ def sidecar(platform, tmp_path):
                 platform_cfg["callback_token"] = callback_token
             if callback_ca_cert is not None:
                 platform_cfg["callback_ca_cert"] = callback_ca_cert
+            if stream_coalesce_ms is not None:
+                platform_cfg["stream_coalesce_ms"] = stream_coalesce_ms
+            if stream_coalesce_max_bytes is not None:
+                platform_cfg["stream_coalesce_max_bytes"] = stream_coalesce_max_bytes
             engine_cfg: dict[str, Any] = {"command": args, "parser": parser or fmt}
             if tool_bridge is not None:
                 engine_cfg["tool_bridge"] = tool_bridge

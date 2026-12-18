@@ -78,6 +78,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--probe-env", default=None, help="逗号分隔环境变量名：输出其值指纹（sha256 前 12 位）或 null")
     ap.add_argument("--probe-argv", action="store_true", help="把完整 argv 写进最终输出（验证占位符渲染）")
     ap.add_argument("--deltas", type=int, default=3, help="增量条数")
+    ap.add_argument("--split-deltas", action="store_true", help="把最终文本切成多份增量逐条输出（合并用例）")
     ap.add_argument("--text", default=None, help="最终文本（JSON 字符串）")
     args, _unknown = ap.parse_known_args(argv)
     try:
@@ -122,17 +123,36 @@ def run_pi(args: argparse.Namespace, sid: str, text: str) -> None:
         if args.text is None:
             text = json.dumps({"summary": "已收到", "toolResult": result}, ensure_ascii=False)
     emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
-    for i in range(max(1, args.deltas)):
-        emit(
-            {
-                "type": "message_update",
-                "assistantMessageEvent": {
-                    "type": "text_delta",
-                    "contentIndex": 0,
-                    "delta": text if i == args.deltas - 1 else "",
-                },
-            }
-        )
+    if args.split_deltas:
+        n = max(1, args.deltas)
+        size = max(1, (len(text) + n - 1) // n)
+        chunks = [text[i:i + size] for i in range(0, len(text), size)] or [text]
+        for i in range(n):
+            delta = chunks[i] if i < len(chunks) else ""
+            emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {
+                        "type": "text_delta",
+                        "contentIndex": 0,
+                        "delta": delta,
+                    },
+                }
+            )
+            if args.delay and args.delay > 0:
+                time.sleep(args.delay)
+    else:
+        for i in range(max(1, args.deltas)):
+            emit(
+                {
+                    "type": "message_update",
+                    "assistantMessageEvent": {
+                        "type": "text_delta",
+                        "contentIndex": 0,
+                        "delta": text if i == args.deltas - 1 else "",
+                    },
+                }
+            )
     emit({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0}})
     content = [] if args.no_complete else [{"type": "text", "text": text}]
     if args.tool_call and not args.tool_loop:

@@ -86,7 +86,22 @@ sidecar 按下面的映射注入给**引擎进程的环境变量**（令牌只�
 pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短期令牌，令牌由平台
 自管的模型网关验签（见契约 CHANGELOG v2）。
 
-**模型配置两种模式兼容**（企业集中管理 ↔ 引擎 CLI 自配）：
+- **`pi` 多轮会话推荐配置**（去掉 `--no-session`，让引擎把会话存到共享会话目录）：
+  ```json
+  {
+    "command": ["pi", "-p", "--mode", "json", "--approve",
+                "--session-dir", "{{sessionDir}}", "{{instruction}}"],
+    "resume_args": ["--session-id", "{{agentSessionId}}"],
+    "parser": "pi"
+  }
+  ```
+  首次运行 pi 生成并上报 `session.id`（平台持久化为 `runtime.agentSessionId`），后续 run 由
+  `resume_args` 注入 `--session-id` 恢复同一会话；`--session-dir` 指向共享的
+  `sessions/<sessionId>/`（跨 run 复用）。若平台不下发 `agentSessionId`，sidecar 每次启动的是新引擎上下文。
+- **可选 turn 文本合并**：`platform.stream_coalesce_ms`（默认 `0` 关闭）与
+  `platform.stream_coalesce_max_bytes`（默认 `4096`）；开启后在窗口内合并连续 `turn` 文本增量
+  （保持信封字段与顺序；契约本就要求客户端不得假设逐字粒度），降低本地平台回调/写库次数。
+- **模型配置两种模式兼容**（企业集中管理 ↔ 引擎 CLI 自配）：
 - 引擎配置可选 `"model_source": "platform" | "engine"`；缺省按是否存在注入通道
   （`model_env` 或 `{{modelId}}`/`{{baseUrl}}` 占位符）自动推断：
   - `platform`（企业集中管理）：平台在 `runtime.modelId / baseUrl / modelToken` 实时下发；
@@ -112,6 +127,8 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
 - **回调重试**：5xx / 429 / 网络错误用**同一请求体与同一 `callbackId`** 有界退避重试
   （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
+  `step_completed` 回调拿不到回执（投递失败/非 2xx）时 **fail-closed**：收尾为
+  `failed{PLATFORM_UNREACHABLE}`，绝不按 `finish` 谎报完成（2xx 但无 `stepAction` 仍保留旧平台 `finish` 兼容语义）。
 - **目录布局**（`--work-root <dir>`，三块分离）：
   ```
   <work_root>/
@@ -140,7 +157,8 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   - **结构化日志**：`tracing` 输出到 stderr，默认 `agent_sidecar_server=info,warn`，可用 `RUST_LOG` 覆盖；
     只记录生命周期（受理 / 取代 / 收敛 / 退出 / 回调失败），不记录事件正文、令牌与 instruction。
 - **万用引擎配置**：
-  - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`；
+  - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`、
+    `{{sessionDir}}`（会话目录路径；续跑/多轮会话引擎用），以及 platform 模式的 `{{modelId}}`/`{{baseUrl}}`；
   - 或配置 `"instruction_arg": true` 将 instruction 追加为最后参数；
   - 引擎可通过环境变量 `AGENT_SIDECAR_INSTRUCTION` 等读取当前步骤上下文；
   - 默认 `stdin=null`；新增 `generic`（别名 `jsonl`）parser 面向常见 stream-json 引擎（claude/cursor/gemini 等），
@@ -203,7 +221,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 81/81、Python 参考实现 81/81。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 84/84、Python 参考实现 84/84。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -217,6 +235,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 断点续跑 | **平台侧为主 + sidecar 能力已备**：平台按已接收 revision 组好下一步/输入后重派新 attempt；sidecar 支持 `runtime.agentSessionId` + `resume_args` 恢复引擎会话、按共享 `sessions/<sessionId>/session.json` 校验历史（缺失则 `SESSION_HISTORY_UNAVAILABLE`）。revision 状态与日志在平台侧，sidecar 不持 revision |
 | 跨副本会话锁 | **已实现**——共享 `work_root` 上的 OS 文件锁（`.session_locks/`），冲突 409 `STALE_SESSION`；`STALE_SESSION` 语义见契约 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
+| 无回调交付模式（SSE/长轮询） | 未实现——当前仅回调模式（`platform.callback_url`），平台需提供回调端点 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
 | agent 会话目录 | `sessions/<sessionId>/`，需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |

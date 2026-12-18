@@ -447,3 +447,74 @@ def test_heartbeat_stop_command_cancels_run(sidecar, platform):
         assert hb.json()["error"]["code"] == "STALE_ATTEMPT"
     finally:
         client.close()
+
+
+def test_step_completed_callback_failure_fails_closed(sidecar, platform):
+    """step_completed 回调 4xx/投递失败：必须 failed{PLATFORM_UNREACHABLE}，不得谎报 completed。"""
+    platform.client_error_status = 422
+    platform.client_error_kind = "step_completed"
+    platform.client_error_remaining = 1
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "failed", settled
+        assert settled.get("error", {}).get("code") == "PLATFORM_UNREACHABLE", settled
+        assert not any(
+            m.get("kind") == "settled" and m.get("runId") == run_id
+            and m.get("runtimeStatus") == "completed"
+            for m in platform.messages
+        ), "回调失败时不得出现 settled{completed}"
+    finally:
+        client.close()
+
+
+def test_step_completed_2xx_without_step_action_still_finishes(sidecar, platform):
+    """旧平台兼容：step_completed 回 2xx 但没有 stepAction → 仍按 finish 收尾 completed。"""
+    platform.omit_step_action = True
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "completed", settled
+    finally:
+        client.close()
+
+
+def test_stream_coalesce_merges_turn_text_deltas(sidecar, platform):
+    """platform.stream_coalesce_ms>0：连续 turn 文本增量被合并，内容不丢不重、顺序不变。"""
+    client = sidecar.start(
+        mode="normal",
+        fmt="pi",
+        extra=["--deltas", "20", "--split-deltas", "--delay", "0"],
+        stream_coalesce_ms=50,
+    )
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "completed", settled
+        texts = [
+            m.get("text") for m in msgs
+            if m.get("kind") == "turn" and m.get("runId") == run_id and m.get("text")
+        ]
+        assert texts, "没有任何 turn 文本事件"
+        expected = json.dumps({"summary": "已收到"}, ensure_ascii=False)
+        assert "".join(texts) == expected, f"合并后文本不完整/顺序错乱: {texts}"
+        assert len(texts) < 20, f"未发生合并（仍收到 {len(texts)} 条 turn）"
+    finally:
+        client.close()

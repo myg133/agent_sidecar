@@ -334,6 +334,8 @@ class Sidecar:
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
         self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
+        self.coalesce_ms = int(config.get("platform", {}).get("stream_coalesce_ms") or 0)
+        self.coalesce_max_bytes = max(1, int(config.get("platform", {}).get("stream_coalesce_max_bytes") or 4096))
         self.engines = config.get("engines", {})
         self.runs: dict[str, Run] = {}
         self.accepted: dict[str, dict] = {}  # attemptId -> 受理回执（幂等）
@@ -674,11 +676,15 @@ class Sidecar:
         model_source = _engine_model_source(cfg)
         model_id_val = str(run.runtime.get("modelId") or "") if model_source == "platform" else ""
         base_url_val = str(run.runtime.get("baseUrl") or "") if model_source == "platform" else ""
-        if cmd and model_source == "platform":
-            cmd = [cmd[0]] + [
-                str(a).replace("{{modelId}}", model_id_val).replace("{{baseUrl}}", base_url_val)
-                for a in cmd[1:]
-            ]
+        session_dir_val = run.session_dir or ""
+        if cmd:
+            rendered_cmd = [cmd[0]]
+            for a in cmd[1:]:
+                s_a = str(a).replace("{{sessionDir}}", session_dir_val)
+                if model_source == "platform":
+                    s_a = s_a.replace("{{modelId}}", model_id_val).replace("{{baseUrl}}", base_url_val)
+                rendered_cmd.append(s_a)
+            cmd = rendered_cmd
         # 续跑：runtime.agentSessionId 存在时才追加 resume_args，并注入环境变量
         agent_sid = run.runtime.get("agentSessionId")
         env = os.environ.copy()
@@ -705,6 +711,7 @@ class Sidecar:
                     .replace("{{stepRunId}}", str((run.step or {}).get("stepRunId", "")))
                     .replace("{{modelId}}", model_id_val)
                     .replace("{{baseUrl}}", base_url_val)
+                    .replace("{{sessionDir}}", session_dir_val)
                 )
 
             cmd += [_render(t) for t in (cfg.get("resume_args") or [])]
@@ -725,6 +732,16 @@ class Sidecar:
             return {"kind": "fail", "error": err("ENGINE_SPAWN_FAILED", str(exc))}
 
         run.status = "running"
+        # 可选 turn 文本合并（默认关闭）：与 Rust 实现同语义，窗口内合并连续文本增量。
+        pending_text = {"text": "", "since": 0.0}
+
+        def _flush_pending() -> None:
+            if pending_text["text"]:
+                out_text = pending_text["text"]
+                pending_text["text"] = ""
+                pending_text["since"] = 0.0
+                self._emit(run, "turn", {"text": out_text})
+
         try:
             assert run.proc.stdout is not None
             for line in run.proc.stdout:
@@ -735,6 +752,12 @@ class Sidecar:
                     break
                 if run.timed_out:
                     return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
+                if (
+                    self.coalesce_ms > 0
+                    and pending_text["text"]
+                    and (time.time() - pending_text["since"]) * 1000 >= self.coalesce_ms
+                ):
+                    _flush_pending()
                 try:
                     events = parser.feed(line)
                 except ParseError as exc:
@@ -743,14 +766,24 @@ class Sidecar:
                 # 会话绑定：拿到 engine 会话 id 时告知平台，由平台持久化 binding
                 # （多步时每步是新引擎进程 → 会话 id 会变 → 变了就重新上报）
                 if parser.agent_session_id and run.bound_session_id != parser.agent_session_id:
+                    _flush_pending()
                     run.bound_session_id = parser.agent_session_id
                     self._write_session_record(run.session_dir, parser.agent_session_id, run)
                     self._emit(run, "turn", {"engine": run.runtime.get("engine"), "agentSessionId": parser.agent_session_id})
                 for ev in events:
                     if ev["type"] == "text":
-                        self._emit(run, "turn", {"text": ev["text"]})
+                        if self.coalesce_ms == 0:
+                            self._emit(run, "turn", {"text": ev["text"]})
+                        else:
+                            if not pending_text["text"]:
+                                pending_text["since"] = time.time()
+                            pending_text["text"] += ev["text"]
+                            if len(pending_text["text"]) >= self.coalesce_max_bytes:
+                                _flush_pending()
                 tool_calls = parser.tool_calls
                 parser.tool_calls = []
+                if tool_calls:
+                    _flush_pending()
                 for tc in tool_calls:
                     # 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
                     declared = {t.get("name") for t in (run.step.get("tools") or [])}
@@ -783,7 +816,8 @@ class Sidecar:
                                 "kind": "fail",
                                 "error": err("ENGINE_TOOL_BRIDGE_FAILED", f"向引擎 stdin 写入 tool_result 失败: {exc}"),
                             }
-            # 步骤读循环结束 → 关掉引擎 stdin，让等待 EOF 的引擎可能退出
+            # 步骤读循环结束 → flush 剩余合并文本；再关掉引擎 stdin
+            _flush_pending()
             if run.proc is not None and run.proc.stdin is not None:
                 try:
                     run.proc.stdin.close()
@@ -845,9 +879,18 @@ class Sidecar:
         if step_usage:
             payload["usage"] = step_usage
         reply = self._emit(run, "step_completed", payload)
-        action = (reply or {}).get("stepAction")
+        if reply is None:
+            # fail-closed：投递失败/非 2xx → 不得当作 finish 谎报完成
+            return {
+                "kind": "fail",
+                "error": err(
+                    "PLATFORM_UNREACHABLE",
+                    "step_completed 回调未拿到回执（投递失败或平台返回非 2xx）",
+                ),
+            }
+        action = reply.get("stepAction")
         if not isinstance(action, dict):
-            # 平台没给裁决 → 按 finish 收尾（既有语义）
+            # 2xx 但平台没给 stepAction → 按 finish 收尾（v1/旧平台兼容语义）
             return {"kind": "finish"}
         act = action.get("action")
         if act in ("next", "retry"):

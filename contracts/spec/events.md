@@ -75,6 +75,8 @@
 | `heartbeat` | `runId`、`attemptId` | 保活。租期由平台持有，sidecar 只能申请续租。 |
 | `settled` | `runtimeStatus`（`completed`/`failed`/`cancelled`/`suspended`）、`usage` | 执行单元收尾。**引擎进程与会话锁清理完成后才发**。 |
 
+> 文本增量粒度：sidecar 可按部署配置在时间窗口内**合并**连续 `turn` 文本增量（默认关闭）；客户端本就不得假设逐字粒度，合并后内容与顺序不变。
+
 ### `display` 的两个值
 
 | 值 | 行为 |
@@ -135,7 +137,7 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 | `ENGINE_TOOL_BRIDGE_FAILED` | `tool_bridge=stdin` 回注 tool_result 失败 | 平台裁决 |
 | `UNKNOWN_PARSER` | 引擎配置的 parser 不存在 | 修配置后重派 |
 | `TOOL_NOT_DECLARED` / `TOOL_ARGS_FORBIDDEN` | 工具不在本步声明内 / 入参携带执行标识或回调地址 | 平台裁决 |
-| `PLATFORM_UNREACHABLE` | 回调平台失败（重试耗尽或 4xx） | 平台排查后重派 |
+| `PLATFORM_UNREACHABLE` | 回调平台失败（重试耗尽或 4xx）；含 `step_completed` 未拿到回执时 **fail-closed**（不得按 `finish` 谎报完成） | 平台排查后重派 |
 | `STEP_FAILED` | 平台裁决该步骤失败（`StepAction.action=fail`） | 平台裁决 |
 | `SESSION_HISTORY_UNAVAILABLE` | 续跑下发 `agentSessionId` 但会话目录无匹配历史 | 平台决定是否用全新上下文重派 |
 | `STEP_NEXT_UNSUPPORTED` / `STEP_RETRY_MISSING_STEP` / `STEP_SPEC_INVALID` / `STEP_RUN_ID_REUSED` | 平台回执里的下一步定义缺失或不合法 | 平台补正后重派 |
