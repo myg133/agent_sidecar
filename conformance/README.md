@@ -23,7 +23,7 @@ python conformance/run.py
 | `FDE_SIDECAR_BIN=<path>` | 指定别的可执行文件（接自己的 sidecar） |
 
 两个实现的 CLI 与端点**完全对齐**（`--config` / `--port` / `--work-root`；`/v1/runs*`、`/v1/capabilities`、`/v1/admin/*`）。
-**当前状态：Rust 76/76、Python 76/76——同一套用例，两种实现，互为可平替。**
+**当前状态：Rust 76/76、Python 76/76——同一套用例，两种实现，互为可平替**（Linux 实测：Rust 实现约 12s、Python 参考实现约 25s；测试桩 `serve_forever` poll 间隔已调小，teardown 不再每条用例白等 0.5s）。
 
 > `test_tls.py` 需要 `openssl` 且 Rust 二进制以 `--features tls` 构建（默认构建会自动 skip）。
 

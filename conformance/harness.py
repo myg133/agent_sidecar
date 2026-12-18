@@ -224,7 +224,11 @@ class PlatformStub:
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
         self._server.stub = self  # type: ignore[attr-defined]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # poll_interval 默认 0.5s：每个用例 teardown 的 shutdown() 都会白等最多 0.5s。
+        # 调小到 0.02s，76 条用例整体快一个数量级（纯测试桩开销，不影响协议语义）。
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
 
     # ── 生命周期 ──
     def start(self) -> "PlatformStub":
