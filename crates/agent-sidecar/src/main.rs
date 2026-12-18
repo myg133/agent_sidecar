@@ -1,7 +1,7 @@
 //! agent-sidecar 二进制入口。
 //!
 //! ```text
-//! agent-sidecar --config <path> [--port 0] [--work-root <dir>]
+//! agent-sidecar --config <path> [--host 127.0.0.1] [--port 0] [--work-root <dir>]
 //! ```
 //!
 //! 启动时打印 `sidecar listening on http://host:port`（与一致性套件的启动器约定一致）。
@@ -17,18 +17,21 @@ use tokio::net::TcpListener;
 #[derive(Debug)]
 struct Args {
     config: String,
+    host: String,
     port: u16,
     work_root: String,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut config = None;
+    let mut host = String::from("127.0.0.1");
     let mut port: u16 = 0;
     let mut work_root = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => config = Some(it.next().ok_or("--config 缺参数")?),
+            "--host" => host = it.next().ok_or("--host 缺参数")?,
             "--port" => {
                 port = it
                     .next()
@@ -42,6 +45,7 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         config: config.ok_or("必须提供 --config")?,
+        host,
         port,
         work_root: work_root.unwrap_or_else(|| {
             std::env::temp_dir()
@@ -82,7 +86,8 @@ async fn main() {
     }
 
     let app = router(sidecar.clone());
-    let listener = match TcpListener::bind(("127.0.0.1", options.port)).await {
+    // 默认只绑本机；容器 / K8s 部署用 `--host 0.0.0.0`。
+    let listener = match TcpListener::bind((args.host.as_str(), options.port)).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[agent-sidecar] 监听失败: {e}");

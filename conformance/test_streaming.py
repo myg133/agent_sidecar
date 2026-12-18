@@ -316,3 +316,47 @@ def test_callback_resend_uses_same_callback_id(sidecar, platform):
         assert len([r for r in platform.issued if "result" in r]) == 1, "重送产生了重复回执"
     finally:
         client.close()
+
+
+def test_pi_tool_call_is_emitted(sidecar, platform):
+    """pi 形态的工具调用（message content 的 toolCall 块）必须被解析并产出 tool_call 事件。"""
+    client = sidecar.start(mode="normal", fmt="pi", extra=["--tool-call", "read_customer"])
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        calls = _events_of(platform, run_id, "tool_call")
+        assert calls, "pi 引擎的 toolCall 块被静默丢弃了"
+        assert_event(calls[0])
+        assert calls[0]["toolName"] == "read_customer"
+    finally:
+        client.close()
+
+
+def test_tool_call_platform_4xx_is_delivery_failure(sidecar, platform):
+    """平台对 tool_call 回 4xx：不得被当成投递成功；应立刻判 PLATFORM_UNREACHABLE 收敛。"""
+    platform.client_error_status = 422
+    platform.client_error_kind = "tool_call"
+    platform.client_error_remaining = 1
+    client = sidecar.start(mode="normal", fmt="codex", extra=["--tool-call", "read_customer"])
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "failed"
+        assert settled.get("error", {}).get("code") == "PLATFORM_UNREACHABLE"
+        # 4xx 是协议错误，不重试：tool_call 只应尝试一次
+        calls = [
+            m for m in platform.messages
+            if m.get("kind") == "tool_call" and m.get("runId") == run_id
+        ]
+        assert len(calls) == 1, f"4xx 不应触发重试，实际尝试 {len(calls)} 次"
+    finally:
+        client.close()

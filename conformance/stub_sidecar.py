@@ -57,6 +57,21 @@ def err(code: str, message: str, details: Any = None) -> dict:
     return {"error": e}
 
 
+def _parse_deadline(raw: Any) -> float | None:
+    """`YYYY-MM-DDTHH:MM:SSZ` → Unix 秒；格式不符返回 None（与 Rust 侧 time::parse_rfc3339 同语义）。"""
+    if not isinstance(raw, str) or len(raw) != 20:
+        return None
+    try:
+        return calendar.timegm(time.strptime(raw, "%Y-%m-%dT%H:%M:%SZ"))
+    except Exception:
+        return None
+
+
+def _view_status(status: str) -> str:
+    """内部状态字符串 → 契约 RunViewStatus（completed → succeeded, suspended → waiting）。"""
+    return {"completed": "succeeded", "suspended": "waiting"}.get(status, status)
+
+
 # ── 步骤定义校验 ─────────────────────────────────────────────────────────
 
 _STEP_STR_FIELDS = ("stageId", "stepId", "stepRunId", "instruction")
@@ -136,6 +151,13 @@ class PiParser:
             text = "".join(c.get("text", "") for c in content if isinstance(c, dict))
             if text:
                 self.output_text = text
+            # pi 的工具调用以 content 块（toolCall / tool_call / tool_use）出现
+            for c in content:
+                if isinstance(c, dict) and c.get("type") in ("toolCall", "tool_call", "tool_use"):
+                    self.tool_calls.append({
+                        "toolName": c.get("name") or "",
+                        "args": c.get("arguments", c.get("input", {})) or {},
+                    })
         elif t == "agent_settled":
             self.finished = True
         return out
@@ -186,10 +208,15 @@ PARSERS = {"pi": PiParser, "codex": CodexParser}
 
 
 class Run:
-    def __init__(self, run_id: str, attempt_id: str, session_id: str, step: dict, runtime: dict) -> None:
+    def __init__(self, run_id: str, attempt_id: str, session_id: str, step: dict, runtime: dict,
+                 trace_id: str | None = None) -> None:
         self.run_id = run_id
         self.attempt_id = attempt_id
         self.session_id = session_id
+        self.trace_id = trace_id
+        self.engine_name = runtime.get("engine")
+        self.event_gate = threading.Lock()
+        self.settled_emitted = False
         self.step = step
         self.runtime = runtime
         self.status = "dispatching"
@@ -229,14 +256,16 @@ class Sidecar:
     def __init__(self, config: dict) -> None:
         self.config = config
         self.platform_url = config.get("platform", {}).get("callback_url", "")
+        self.callback_token = config.get("platform", {}).get("callback_token")
         self.engines = config.get("engines", {})
         self.runs: dict[str, Run] = {}
         self.accepted: dict[str, dict] = {}  # attemptId -> 受理回执（幂等）
         self.attempt_bodies: dict[str, str] = {}  # attemptId -> 请求体指纹
+        self.limits: dict[str, int] = {"concurrencyTotal": 8, "concurrencyPerEngine": 4, "timeoutSeconds": 600}
         self.lock = threading.Lock()
 
     # ── HTTP 出站（回调平台）──
-    def _post(self, url: str, payload: dict, attempts: int = 3) -> dict | None:
+    def _post(self, url: str, payload: dict, attempts: int = 4) -> dict | None:
         """回调平台。失败时**用同一条消息**（同一 callbackId）有界重试。
 
         重送必须沿用原 callbackId 与原请求体——这是回调幂等的前提。
@@ -245,35 +274,54 @@ class Sidecar:
         import urllib.request
 
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.callback_token:
+            headers["Authorization"] = f"Bearer {self.callback_token}"
         for i in range(attempts):
-            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(url, data=data, headers=headers)
+            delay = 0.1 * (i + 1)
             try:
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     body = resp.read().decode("utf-8")
                     return json.loads(body) if body else {}
             except urllib.error.HTTPError as exc:
-                if exc.code < 500:
-                    return None  # 4xx 是协议错误，重试没有意义
+                # 429（限流）与 5xx（上游）在截止时间内有界退避；其余 4xx 是协议错误，不重试
+                if exc.code != 429 and exc.code < 500:
+                    return None
+                if exc.code == 429:
+                    raw = (exc.headers or {}).get("Retry-After") if exc.headers is not None else None
+                    try:
+                        delay = min(float(raw), 5.0) if raw is not None else delay
+                    except (TypeError, ValueError):
+                        pass
                 last = exc
             except Exception:
                 last = None
             if i < attempts - 1:
-                time.sleep(0.05 * (i + 1))
+                time.sleep(delay)
         return None
 
-    def _emit(self, run: Run, kind: str, payload: dict) -> dict | None:
-        msg = {
-            "protocolVersion": PROTOCOL_VERSION,
-            "kind": kind,
-            "runId": run.run_id,
-            "attemptId": run.attempt_id,
-            "stepRunId": run.step.get("stepRunId"),
-            "sessionId": run.session_id,
-            "traceId": run.run_id,
-            "callbackId": f"cb_{uuid.uuid4().hex[:12]}",
-            **payload,
-        }
-        return self._post(self.platform_url, msg)
+    def _emit(self, run: Run, kind: str, payload: dict, settled: bool = False) -> dict | None:
+        # 事件顺序闸门：settled 之后不再发普通事件；普通事件不得越过在途 settled。
+        with run.event_gate:
+            if settled:
+                if run.settled_emitted:
+                    return None
+                run.settled_emitted = True
+            elif run.settled_emitted:
+                return None
+            msg = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "kind": kind,
+                "runId": run.run_id,
+                "attemptId": run.attempt_id,
+                "stepRunId": run.step.get("stepRunId"),
+                "sessionId": run.session_id,
+                "traceId": run.trace_id or run.run_id,
+                "callbackId": f"cb_{uuid.uuid4().hex[:12]}",
+                **payload,
+            }
+            return self._post(self.platform_url, msg)
 
     # ── 受理 ──
     def dispatch(self, body: dict) -> tuple[int, dict]:
@@ -288,22 +336,49 @@ class Sidecar:
         engine_name = runtime.get("engine")
         if engine_name not in self.engines:
             return 422, err("INVALID_PAYLOAD", f"未知 engine: {engine_name}")
+        if runtime.get("deadlineAt") is not None and _parse_deadline(runtime.get("deadlineAt")) is None:
+            return 422, err("INVALID_PAYLOAD", f"deadlineAt 不是合法 RFC3339 时间戳: {runtime.get('deadlineAt')}")
 
         fingerprint = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        receipt = {
+            "protocolVersion": PROTOCOL_VERSION,
+            "runId": body["runId"],
+            "attemptId": attempt_id,
+            "status": "accepted",
+        }
+        # 单锁 check-and-reserve（受理幂等，与 Rust 实现同语义）
         with self.lock:
             if attempt_id in self.accepted:
                 if self.attempt_bodies.get(attempt_id) != fingerprint:
                     return 409, err("IDEMPOTENCY_CONFLICT", "attemptId 已被不同请求体占用")
                 return 202, self.accepted[attempt_id]
-            receipt = {
-                "protocolVersion": PROTOCOL_VERSION,
-                "runId": body["runId"],
-                "attemptId": attempt_id,
-                "status": "accepted",
-            }
             self.accepted[attempt_id] = receipt
             self.attempt_bodies[attempt_id] = fingerprint
-            run = Run(body["runId"], attempt_id, body["sessionId"], body["step"], runtime)
+            old = self.runs.get(body["runId"])
+
+        # 同一 runId 的新 attempt 取代旧 attempt：先收掉旧进程，防止漏杀
+        if old is not None and not old.finished:
+            old.cancel_requested = True
+            self._kill(old)
+            self._settle(old, "cancelled", None)
+
+        # 限额：total / per-engine 并发满 → 429 TOO_MANY_RUNS（可用 Retry-After 重试）
+        with self.lock:
+            active = [r for r in self.runs.values() if not r.finished]
+            total = len(active)
+            per_engine = sum(1 for r in active if r.engine_name == engine_name)
+            if total >= self.limits["concurrencyTotal"] or per_engine >= self.limits["concurrencyPerEngine"]:
+                # 回滚占位，否则同一 attemptId 被永久卡住
+                self.accepted.pop(attempt_id, None)
+                self.attempt_bodies.pop(attempt_id, None)
+                return 429, err(
+                    "TOO_MANY_RUNS",
+                    f"并发配额已满（total={self.limits['concurrencyTotal']}, per_engine={self.limits['concurrencyPerEngine']}）",
+                )
+            run = Run(
+                body["runId"], attempt_id, body["sessionId"], body["step"], runtime,
+                trace_id=body.get("traceId"),
+            )
             self.runs[body["runId"]] = run
 
         threading.Thread(target=self._drive, args=(run, engine_name), daemon=True).start()
@@ -536,7 +611,7 @@ class Sidecar:
         if error:
             # err() 返回 {"error": {...}}，取内层以符合契约的 Error 结构
             payload["error"] = error.get("error", error) if isinstance(error, dict) else error
-        self._emit(run, "settled", payload)
+        self._emit(run, "settled", payload, settled=True)
 
     # ── 平台 → sidecar ──
     def deliver_reply(self, run_id: str, body: dict) -> None:
@@ -546,11 +621,18 @@ class Sidecar:
         cb = body.get("callbackId")
         if cb:
             run.deliver(cb, body)
+            # 入站回执表有界：无消费者时不得无限增长
+            with run.lock:
+                while len(run.replies) > 64:
+                    run.replies.pop(next(iter(run.replies)))
 
     def cancel(self, run_id: str) -> tuple[int, dict]:
         run = self.runs.get(run_id)
         if run is None:
             return 404, err("NOT_FOUND", run_id)
+        # 已终态的 run 不能再「取消」：返回 STALE_ATTEMPT
+        if run.finished:
+            return 409, err("STALE_ATTEMPT", "执行已结束")
         run.cancel_requested = True
         self._kill(run)
         return 202, {"protocolVersion": PROTOCOL_VERSION, "runId": run_id, "attemptId": run.attempt_id, "status": "accepted"}
@@ -592,7 +674,11 @@ class Sidecar:
                 "minItems", "maxItems", "description", "minimum", "maximum",
                 "minLength", "maxLength", "enum",
             ],
-            "limits": {"concurrencyTotal": 8, "concurrencyPerEngine": 4, "timeoutSeconds": 600},
+            "limits": {
+                "concurrencyTotal": self.limits["concurrencyTotal"],
+                "concurrencyPerEngine": self.limits["concurrencyPerEngine"],
+                "timeoutSeconds": self.limits["timeoutSeconds"],
+            },
         }
 
 
@@ -605,11 +691,13 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def _send(self, status: int, payload: Any) -> None:
+    def _send(self, status: int, payload: Any, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -632,12 +720,26 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, err("NOT_FOUND", run_id))
             else:
                 self._send(200, {
-                    "runId": run.run_id, "attemptId": run.attempt_id, "status": run.status,
+                    "runId": run.run_id, "attemptId": run.attempt_id,
+                    "status": _view_status(run.status),
                     "sessionId": run.session_id,
                     "pid": run.proc.pid if run.proc else None,
                 })
         elif self.path.startswith("/healthz"):
             self._send(200, {"ok": True})
+        else:
+            self._send(404, err("NOT_FOUND", self.path))
+
+    def do_PUT(self) -> None:  # noqa: N802
+        sc: Sidecar = self.server.sidecar  # type: ignore[attr-defined]
+        if self.path.startswith("/v1/admin/limits"):
+            body = self._read_json()
+            with sc.lock:
+                for key in ("concurrencyTotal", "concurrencyPerEngine", "timeoutSeconds"):
+                    if isinstance(body.get(key), int):
+                        sc.limits[key] = body[key]
+                limits = dict(sc.limits)
+            self._send(200, limits)
         else:
             self._send(404, err("NOT_FOUND", self.path))
 
@@ -647,7 +749,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         if parts[:2] == ["v1", "runs"] and len(parts) == 2:
             status, payload = sc.dispatch(body)
-            self._send(status, payload)
+            headers = {"Retry-After": "1"} if status == 429 else None
+            self._send(status, payload, headers=headers)
         elif parts[:2] == ["v1", "runs"] and len(parts) == 4 and parts[3] == "callbacks":
             sc.deliver_reply(parts[2], body)
             self._send(200, {"protocolVersion": PROTOCOL_VERSION, "callbackId": body.get("callbackId"), "ack": True})
@@ -661,6 +764,8 @@ class _Handler(BaseHTTPRequestHandler):
             run = sc.runs.get(parts[2])
             if run is None:
                 self._send(404, {"error": {"code": "NOT_FOUND", "message": parts[2]}})
+            elif run.finished:
+                self._send(409, err("STALE_ATTEMPT", "执行已结束"))
             else:
                 run.cancel_requested = True
                 sc._kill(run)
@@ -668,7 +773,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(202, {"protocolVersion": PROTOCOL_VERSION, "runId": run.run_id, "attemptId": run.attempt_id, "status": "accepted"})
         elif parts[:3] == ["v1", "admin", "runs"] and len(parts) == 3:
             self._send(200, {"items": [
-                {"runId": r.run_id, "attemptId": r.attempt_id, "sessionId": r.session_id, "status": r.status}
+                {"runId": r.run_id, "attemptId": r.attempt_id, "sessionId": r.session_id,
+                 "status": _view_status(r.status)}
                 for r in sc.runs.values()
             ]})
         else:
@@ -678,6 +784,7 @@ class _Handler(BaseHTTPRequestHandler):
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="最小参考 sidecar（一致性自测用）")
     ap.add_argument("--config", required=True, help="引擎与平台配置 JSON")
+    ap.add_argument("--host", default="127.0.0.1", help="监听地址（容器内用 0.0.0.0）")
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--work-root", default=None, help="工作目录根（与 Rust 实现 CLI 对齐）")
     args = ap.parse_args(argv)
@@ -686,7 +793,7 @@ def main(argv: list[str]) -> int:
         config = json.load(fh)
 
     sc = Sidecar(config)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), _Handler)
+    server = ThreadingHTTPServer((args.host, args.port), _Handler)
     server.sidecar = sc  # type: ignore[attr-defined]
     host, port = server.server_address[:2]
     print(f"sidecar listening on http://{host}:{port}", flush=True)

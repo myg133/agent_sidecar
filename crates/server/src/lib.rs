@@ -11,7 +11,7 @@
 //! | `GET  /v1/capabilities` | 平台 → sidecar：能力自描述 |
 //! | `/v1/admin/*` | 运维面（不对外承诺版本） |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -40,6 +40,9 @@ use tokio::sync::{Mutex, RwLock};
 pub struct PlatformConfig {
     #[serde(rename = "callback_url")]
     pub callback_url: String,
+    /// 出站回调凭据（可选）：配置后每个回调带 `Authorization: Bearer <token>`。
+    #[serde(rename = "callback_token", default)]
+    pub callback_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,7 +133,13 @@ fn engine_command_args(
                 .replace("{{sessionId}}", session_id)
         })
         .collect();
-    if engine_cfg.instruction_arg {
+    // 仅在 argv 中**没有** `{{instruction}}` 占位符时才追加：两者同时配时不得重复传 instruction。
+    let has_placeholder = engine_cfg
+        .command
+        .iter()
+        .skip(1)
+        .any(|arg| arg.contains("{{instruction}}"));
+    if engine_cfg.instruction_arg && !has_placeholder {
         args.push(step.instruction.clone());
     }
     args
@@ -181,6 +190,12 @@ pub struct RunHandle {
     pub replies: Mutex<HashMap<String, Value>>,
     /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
     pub admission_released: AtomicBool,
+    /// 事件顺序闸门：所有回调串行化，保证「settled 之后不再发普通事件」。
+    pub event_gate: Mutex<()>,
+    /// 是否已发过 settled（settled 只发一次，且是事件的最后一条）。
+    pub settled_emitted: AtomicBool,
+    /// 平台传入的 traceId；缺省回落 runId。
+    pub trace_id: Option<String>,
     /// 本次 attempt 生效预算（受 /v1/admin/limits.timeoutSeconds 上限约束）。
     pub effective_budget_seconds: i64,
     pub effective_deadline_unix: i64,
@@ -191,12 +206,13 @@ impl RunHandle {
     /// 事件工厂：信封里的 `stepRunId` 始终是**当前步骤**的。
     pub async fn factory(&self) -> EventFactory {
         let step_run_id = self.step.read().await.step_run_id.clone();
+        let trace = self.trace_id.as_deref().unwrap_or(&self.run_id);
         EventFactory::new(
             &self.run_id,
             &self.attempt_id,
             Some(&step_run_id),
             Some(&self.session_id),
-            Some(&self.run_id),
+            Some(trace),
         )
     }
 }
@@ -223,6 +239,8 @@ pub struct Sidecar {
     pub runs: RwLock<HashMap<String, Arc<RunHandle>>>,
     /// attemptId → (受理回执, 请求体指纹)：受理幂等
     pub accepted: Mutex<HashMap<String, (AcceptReceipt, String)>>,
+    /// 受理记录插入顺序，用于上限淘汰（无 TTL 时防止无限增长）。
+    pub accepted_order: Mutex<VecDeque<String>>,
     pub limits: RwLock<Limits>,
     /// 当前活跃 run 的准入计数（total / per-engine）；用于真正执行 limits。
     pub admission: Mutex<Admission>,
@@ -274,17 +292,57 @@ fn ok_json<T: Serialize>(value: T) -> Response {
     (StatusCode::OK, Json(value)).into_response()
 }
 
+/// 内部状态字符串 → 契约 `RunViewStatus`。
+///
+/// `settle` 写入的是 `completed` / `suspended`（与 settled 事件的 runtimeStatus 同词），
+/// 而 RunViewStatus 里对应的是 `succeeded` / `waiting`——不映射会落回 `dispatching`。
+fn map_run_status(status: &str) -> RunViewStatus {
+    match status {
+        "dispatching" => RunViewStatus::Dispatching,
+        "running" => RunViewStatus::Running,
+        "settling" => RunViewStatus::Settling,
+        "waiting" | "suspended" => RunViewStatus::Waiting,
+        "succeeded" | "completed" => RunViewStatus::Succeeded,
+        "failed" => RunViewStatus::Failed,
+        "cancelled" => RunViewStatus::Cancelled,
+        _ => RunViewStatus::Dispatching,
+    }
+}
+
+/// stderr 尾部诊断：只取尾部有限字符，压成单行附加到错误消息后面。
+fn stderr_suffix(tail: &Arc<std::sync::Mutex<String>>) -> String {
+    let Ok(buf) = tail.lock() else {
+        return String::new();
+    };
+    let text = buf.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut s: String = text
+        .chars()
+        .rev()
+        .take(1024)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    s = s.replace('\n', " | ");
+    format!(" [stderr] {s}")
+}
+
 impl Sidecar {
     pub fn new(options: &SidecarOptions) -> Result<Self, String> {
         let raw = std::fs::read_to_string(&options.config_path).map_err(|e| e.to_string())?;
         let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let client = PlatformClient::new(&config.platform.callback_url)?;
+        let client = PlatformClient::new(&config.platform.callback_url)?
+            .with_bearer_token(config.platform.callback_token.clone());
         let work_root = WorkRoot::new(&options.work_root).map_err(|e| e.to_string())?;
         Ok(Self {
             config,
             client,
             runs: RwLock::new(HashMap::new()),
             accepted: Mutex::new(HashMap::new()),
+            accepted_order: Mutex::new(VecDeque::new()),
             limits: RwLock::new(Limits::default()),
             admission: Mutex::new(Admission::default()),
             work_root,
@@ -292,7 +350,24 @@ impl Sidecar {
     }
 
     /// 回调平台：带幂等键的一条消息 → 回执。
-    async fn emit(&self, _handle: &RunHandle, event: &Value) -> Option<HttpResponse> {
+    ///
+    /// **顺序闸门**：`settled` 之后不得再发普通事件，且普通事件不得越过已在途的 `settled`。
+    /// （取消路径在另一个任务里立刻 settle，而 drive 任务可能正卡在一条 `turn` 的发送上——
+    /// 没有闸门时平台会先收到 `settled` 再收到 `step_completed`。）
+    async fn emit(
+        &self,
+        handle: &Arc<RunHandle>,
+        event: &Value,
+        settled: bool,
+    ) -> Option<HttpResponse> {
+        let _gate = handle.event_gate.lock().await;
+        if settled {
+            if handle.settled_emitted.swap(true, Ordering::SeqCst) {
+                return None;
+            }
+        } else if handle.settled_emitted.load(Ordering::SeqCst) {
+            return None;
+        }
         self.client.post(&event.to_string()).await
     }
 
@@ -339,14 +414,31 @@ impl Sidecar {
                 "引擎命令为空",
             );
         }
+        // 非法 deadlineAt 不得被静默当成「无截止」——契约的时间戳是带 pattern 的必填格式。
+        if let Some(raw) = req.runtime.deadline_at.as_deref() {
+            if time::parse_rfc3339(raw).is_none() {
+                return err_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PAYLOAD",
+                    &format!("deadlineAt 不是合法 RFC3339 时间戳: {raw}"),
+                );
+            }
+        }
 
-        // 受理幂等：同 attemptId 同体重送返回原回执；异体 409
+        // 受理幂等：**单锁 check-and-reserve**。
+        // 不能「读一次锁再写一次锁」——两个并发同 attemptId 请求会同时通过检查、各起一个进程。
         let fingerprint = serde_json::to_string(&req).unwrap_or_default();
+        let receipt = AcceptReceipt {
+            protocol_version: PROTOCOL_VERSION,
+            run_id: req.run_id.clone(),
+            attempt_id: req.attempt_id.clone(),
+            status: ACCEPT_RECEIPT_STATUS.to_string(),
+        };
         {
-            let accepted = self.accepted.lock().await;
-            if let Some((receipt, prev)) = accepted.get(&req.attempt_id) {
+            let mut accepted = self.accepted.lock().await;
+            if let Some((prev_receipt, prev)) = accepted.get(&req.attempt_id) {
                 if *prev == fingerprint {
-                    return (StatusCode::ACCEPTED, Json(receipt.clone())).into_response();
+                    return (StatusCode::ACCEPTED, Json(prev_receipt.clone())).into_response();
                 }
                 return err_response(
                     StatusCode::CONFLICT,
@@ -354,24 +446,47 @@ impl Sidecar {
                     "attemptId 已被不同请求体占用",
                 );
             }
+            accepted.insert(
+                req.attempt_id.clone(),
+                (receipt.clone(), fingerprint.clone()),
+            );
+            let mut order = self.accepted_order.lock().await;
+            order.push_back(req.attempt_id.clone());
+            while order.len() > 2048 {
+                if let Some(old) = order.pop_front() {
+                    accepted.remove(&old);
+                }
+            }
         }
 
-        let work_dir = match self.work_root.prepare(&req.run_id) {
-            Ok(d) => d,
-            Err(e) => {
-                return err_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "WORKDIR_FAILED",
-                    &e.to_string(),
-                )
+        // 同一 runId 的新 attempt 取代旧 attempt：
+        // 旧 handle 若不主动收掉，被 runs.insert 覆盖后 cancel / kill_all 都摸不到它 → 漏杀孤儿。
+        let old = { self.runs.read().await.get(&req.run_id).cloned() };
+        if let Some(old) = old {
+            if !old.finished.load(Ordering::SeqCst) {
+                old.cancel.store(true, Ordering::SeqCst);
+                self.kill_child(&old).await;
+                self.settle(&old, "cancelled", None, None).await;
             }
-        };
+        }
 
         // 限额真正参与调度：total/per-engine 并发满 → 429 TOO_MANY_RUNS（可用 Retry-After 重试）。
         let limits_snapshot = self.limits.read().await.clone();
         {
             let mut admission = self.admission.lock().await;
             if !admission.admit(&req.runtime.engine, &limits_snapshot) {
+                drop(admission);
+                // 受理失败路径必须回滚占位，否则同一 attemptId 被永久卡住。
+                {
+                    let mut map = self.accepted.lock().await;
+                    if map
+                        .get(&req.attempt_id)
+                        .map(|(_, fp)| fp.as_str() == fingerprint.as_str())
+                        .unwrap_or(false)
+                    {
+                        map.remove(&req.attempt_id);
+                    }
+                }
                 let mut resp = err_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "TOO_MANY_RUNS",
@@ -385,6 +500,32 @@ impl Sidecar {
                 return resp;
             }
         }
+
+        // 工作目录在准入通过后才创建（429 拒绝的请求不应该留下目录）。
+        let work_dir = match self.work_root.prepare(&req.run_id) {
+            Ok(d) => d,
+            Err(e) => {
+                {
+                    let mut admission = self.admission.lock().await;
+                    admission.release(&req.runtime.engine);
+                }
+                {
+                    let mut map = self.accepted.lock().await;
+                    if map
+                        .get(&req.attempt_id)
+                        .map(|(_, fp)| fp.as_str() == fingerprint.as_str())
+                        .unwrap_or(false)
+                    {
+                        map.remove(&req.attempt_id);
+                    }
+                }
+                return err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "WORKDIR_FAILED",
+                    &e.to_string(),
+                );
+            }
+        };
 
         let now = time::now_unix();
         let admin_deadline = now.saturating_add(limits_snapshot.timeout_seconds as i64);
@@ -414,6 +555,9 @@ impl Sidecar {
             work_dir,
             replies: Mutex::new(HashMap::new()),
             admission_released: AtomicBool::new(false),
+            event_gate: Mutex::new(()),
+            settled_emitted: AtomicBool::new(false),
+            trace_id: req.trace_id.clone(),
             effective_budget_seconds,
             effective_deadline_unix,
             started_unix: now,
@@ -421,16 +565,6 @@ impl Sidecar {
         {
             let mut runs = self.runs.write().await;
             runs.insert(req.run_id.clone(), handle.clone());
-        }
-        let receipt = AcceptReceipt {
-            protocol_version: PROTOCOL_VERSION,
-            run_id: req.run_id.clone(),
-            attempt_id: req.attempt_id.clone(),
-            status: ACCEPT_RECEIPT_STATUS.to_string(),
-        };
-        {
-            let mut accepted = self.accepted.lock().await;
-            accepted.insert(req.attempt_id.clone(), (receipt.clone(), fingerprint));
         }
 
         let sidecar = self.clone();
@@ -504,7 +638,7 @@ impl Sidecar {
                 }
                 let ev = hb_handle.factory().await.event(EventKind::Heartbeat);
                 let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload).await {
+                if let Some(resp) = hb_sidecar.emit(&hb_handle, &payload, false).await {
                     if let Some(v) = resp.json() {
                         if v.get("command").and_then(Value::as_str) == Some("stop") {
                             hb_handle.cancel.store(true, Ordering::SeqCst);
@@ -549,7 +683,7 @@ impl Sidecar {
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         // 隔离工作目录
         let _ = cmd.current_dir(&handle.work_dir);
@@ -599,6 +733,33 @@ impl Sidecar {
                 "无法取得引擎 stdout",
             ));
         };
+        // stderr 尾部诊断：失败时能看到引擎到底报了什么错；只保留尾部有限长度，不进日志。
+        let stderr_tail: Arc<std::sync::Mutex<String>> =
+            Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr = {
+            let mut slot = handle.child.lock().await;
+            slot.as_mut().and_then(|c| c.stderr.take())
+        };
+        if let Some(stderr) = stderr {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut err = stderr;
+                let mut lines = BufReader::new(&mut err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut buf) = tail.lock() {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                        if buf.len() > 8192 {
+                            let mut cut = buf.len() - 4096;
+                            while cut < buf.len() && !buf.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            buf.drain(..cut);
+                        }
+                    }
+                }
+            });
+        }
         let mut lines = BufReader::new(stdout).lines();
 
         loop {
@@ -623,7 +784,14 @@ impl Sidecar {
                     ));
                 }
                 Ok(Ok(None)) => break, // EOF
-                Ok(Err(_)) => break,   // 读错误
+                Ok(Err(e)) => {
+                    // 读错误不得静默当成 EOF
+                    self.kill_child(handle).await;
+                    return StepOutcome::Fail(ProtocolError::new(
+                        "AGENT_OUTPUT_INVALID",
+                        format!("读取引擎输出失败: {e}"),
+                    ));
+                }
                 Ok(Ok(Some(line))) => line,
             };
             let line = line.trim();
@@ -652,7 +820,7 @@ impl Sidecar {
                     ev.engine = Some(handle.runtime.engine.clone());
                     ev.agent_session_id = Some(sid.to_string());
                     let payload = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                    self.emit(handle, &payload).await;
+                    self.emit(handle, &payload, false).await;
                 }
             }
 
@@ -661,7 +829,7 @@ impl Sidecar {
                 let mut e = handle.factory().await.event(EventKind::Turn);
                 e.text = Some(text);
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                self.emit(handle, &payload).await;
+                self.emit(handle, &payload, false).await;
             }
 
             for tc in parser.take_tool_calls() {
@@ -704,7 +872,7 @@ impl Sidecar {
                 e.tool_name = Some(tc.tool_name.clone());
                 e.args = Some(tc.args.clone());
                 let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                let reply = self.emit(handle, &payload).await;
+                let reply = self.emit(handle, &payload, false).await;
                 let Some(reply) = reply else {
                     self.kill_child(handle).await;
                     return StepOutcome::Fail(ProtocolError::new(
@@ -736,7 +904,7 @@ impl Sidecar {
                 let code_num = code.code().unwrap_or(-1);
                 StepOutcome::Fail(ProtocolError::new(
                     "AGENT_EXIT_NONZERO",
-                    format!("引擎退出码 {code_num}"),
+                    format!("引擎退出码 {code_num}{}", stderr_suffix(&stderr_tail)),
                 ))
             }
             None => StepOutcome::Fail(ProtocolError::new(
@@ -747,7 +915,7 @@ impl Sidecar {
                 if !parser.finished() {
                     return StepOutcome::Fail(ProtocolError::new(
                         "AGENT_OUTPUT_INVALID",
-                        "引擎未给出结束标志",
+                        format!("引擎未给出结束标志{}", stderr_suffix(&stderr_tail)),
                     ));
                 }
                 self.complete_step(handle, parser.output_text()).await
@@ -776,7 +944,7 @@ impl Sidecar {
         e.status = Some(status);
         e.output = output.clone();
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-        let reply = self.emit(handle, &payload).await;
+        let reply = self.emit(handle, &payload, false).await;
 
         let action = reply
             .as_ref()
@@ -849,7 +1017,7 @@ impl Sidecar {
         admission.release(&handle.runtime.engine);
     }
 
-    /// 终态上报（只发一次）。
+    /// 终态上报（只发一次，且是事件的最后一条）。
     async fn settle(
         &self,
         handle: &Arc<RunHandle>,
@@ -872,7 +1040,24 @@ impl Sidecar {
         e.error = error;
         e.usage = usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-        self.emit(handle, &payload).await;
+        self.emit(handle, &payload, true).await;
+
+        // 终态历史有界：只留最近的一部分 handle，防止长期 1:N 运行下内存无限增长。
+        let mut runs = self.runs.write().await;
+        if runs.len() > 256 {
+            let excess = runs.len() - 256;
+            let evict: Vec<String> = runs
+                .iter()
+                .filter(|(id, h)| {
+                    id.as_str() != handle.run_id.as_str() && h.finished.load(Ordering::SeqCst)
+                })
+                .map(|(id, _)| id.clone())
+                .take(excess)
+                .collect();
+            for id in evict {
+                runs.remove(&id);
+            }
+        }
     }
 
     async fn kill_child(&self, handle: &Arc<RunHandle>) {
@@ -930,16 +1115,7 @@ async fn get_run(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -
         attempt_id: handle.attempt_id.clone(),
         step_run_id: Some(handle.step.read().await.step_run_id.clone()),
         session_id: Some(handle.session_id.clone()),
-        status: match status.as_str() {
-            "dispatching" => RunViewStatus::Dispatching,
-            "running" => RunViewStatus::Running,
-            "settling" => RunViewStatus::Settling,
-            "waiting" => RunViewStatus::Waiting,
-            "succeeded" => RunViewStatus::Succeeded,
-            "failed" => RunViewStatus::Failed,
-            "cancelled" => RunViewStatus::Cancelled,
-            _ => RunViewStatus::Dispatching,
-        },
+        status: map_run_status(&status),
         lease_until: None,
         engine: Some(handle.runtime.engine.clone()),
         agent_session_id,
@@ -965,11 +1141,14 @@ async fn post_callbacks(
     if let Some(cb) = value.get("callbackId").and_then(Value::as_str) {
         let handle = { sc.runs.read().await.get(&run_id).cloned() };
         if let Some(handle) = handle {
-            handle
-                .replies
-                .lock()
-                .await
-                .insert(cb.to_string(), value.clone());
+            let mut replies = handle.replies.lock().await;
+            replies.insert(cb.to_string(), value.clone());
+            // 入站回执表有界：无消费者时不得无限增长。
+            while replies.len() > 64 {
+                if let Some(first) = replies.keys().next().cloned() {
+                    replies.remove(&first);
+                }
+            }
         }
     }
     ok_json(json!({
@@ -1001,6 +1180,10 @@ async fn post_cancel(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String
     let Some(handle) = handle else {
         return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
     };
+    // 已终态的 run 不能再「取消」：返回 STALE_ATTEMPT（契约：执行已失效）。
+    if handle.finished.load(Ordering::SeqCst) {
+        return err_response(StatusCode::CONFLICT, "STALE_ATTEMPT", "执行已结束");
+    }
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
     sc.settle(&handle, "cancelled", None, None).await;
@@ -1088,6 +1271,9 @@ async fn post_admin_kill(State(sc): State<Shared>, AxumPath(run_id): AxumPath<St
     let Some(handle) = handle else {
         return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
     };
+    if handle.finished.load(Ordering::SeqCst) {
+        return err_response(StatusCode::CONFLICT, "STALE_ATTEMPT", "执行已结束");
+    }
     handle.cancel.store(true, Ordering::SeqCst);
     sc.kill_child(&handle).await;
     sc.settle(&handle, "cancelled", None, None).await;
@@ -1442,5 +1628,25 @@ mod instruction_arg_tests {
         assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
         let legacy = engine_command_args(&engine(&["fake_agent"], false), &step, "s");
         assert!(legacy.is_empty());
+    }
+
+    #[test]
+    fn instruction_arg_does_not_duplicate_placeholder() {
+        // 同时配占位符与 instruction_arg=true：占位符已传过 instruction，不得再追加一次
+        let cfg = engine(&["pi", "-p", "{{instruction}}"], true);
+        let args = engine_command_args(&cfg, &step(), "s");
+        assert_eq!(args, vec!["-p".to_string(), "fix bug".to_string()]);
+    }
+
+    #[test]
+    fn run_status_maps_contract_enum() {
+        assert_eq!(
+            map_run_status("completed"),
+            RunViewStatus::Succeeded,
+            "settle 写 completed，RunView 必须报 succeeded"
+        );
+        assert_eq!(map_run_status("suspended"), RunViewStatus::Waiting);
+        assert_eq!(map_run_status("failed"), RunViewStatus::Failed);
+        assert_eq!(map_run_status("cancelled"), RunViewStatus::Cancelled);
     }
 }

@@ -125,6 +125,14 @@ def assert_event(message: Any, schema_name: str = "events.schema.json") -> None:
 # ── 平台侧服务端（接收 sidecar 回调） ─────────────────────────────────────
 
 
+class _Canned:
+    """注入一个指定 HTTP 状态的响应（用于验证 4xx 不得被当作投递成功）。"""
+
+    def __init__(self, status: int, body: dict) -> None:
+        self.status = status
+        self.body = body
+
+
 class _CallbackHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -151,8 +159,16 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         stub: PlatformStub = self.server.stub  # type: ignore[attr-defined]
         if self.path.startswith("/internal/callbacks"):
             msg = self._read_json()
+            if stub.require_bearer is not None:
+                auth = self.headers.get("Authorization") or ""
+                if auth != f"Bearer {stub.require_bearer}":
+                    stub.auth_failures += 1
+                    self._send(401, {"error": {"code": "UNAUTHORIZED", "message": "缺少或无效的 Bearer token"}})
+                    return
             receipt = stub.handle_callback(msg)
-            if receipt is None:
+            if isinstance(receipt, _Canned):
+                self._send(receipt.status, receipt.body)
+            elif receipt is None:
                 self._send(500, {"error": {"code": "INJECTED_FAILURE", "message": "注入的失败"}})
             else:
                 self._send(200, receipt)
@@ -182,6 +198,10 @@ class PlatformStub:
         lease_seconds: int = 20,
         fail_first_n: int = 0,
         fail_kind: str | None = None,
+        client_error_status: int = 422,
+        client_error_kind: str | None = None,
+        client_error_remaining: int = 0,
+        require_bearer: str | None = None,
     ) -> None:
         self.messages: list[dict] = []
         self.receipts: dict[str, dict] = {}
@@ -194,6 +214,13 @@ class PlatformStub:
         self.lease_seconds = lease_seconds
         self.fail_first_n = fail_first_n  # 前 N 次回调返回 500，用于验「重送同 callbackId」
         self.fail_kind = fail_kind        # 限定只对某一类消息注入失败（None = 全部）
+        # 注入 N 次指定 4xx（默认 422）：验证 sidecar 不把 4xx 当成投递成功、也不无限重试
+        self.client_error_status = client_error_status
+        self.client_error_kind = client_error_kind
+        self.client_error_remaining = client_error_remaining
+        # 若设置，回调必须带 Authorization: Bearer <require_bearer>，否则回 401
+        self.require_bearer = require_bearer
+        self.auth_failures = 0
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
         self._server.stub = self  # type: ignore[attr-defined]
@@ -226,6 +253,14 @@ class PlatformStub:
             if self.fail_first_n > 0 and (self.fail_kind is None or kind == self.fail_kind):
                 self.fail_first_n -= 1
                 return None  # 注入失败：不给回执，逼对端重送
+            if self.client_error_remaining > 0 and (
+                self.client_error_kind is None or kind == self.client_error_kind
+            ):
+                self.client_error_remaining -= 1
+                return _Canned(
+                    self.client_error_status,
+                    {"error": {"code": "INJECTED_CLIENT_ERROR", "message": "注入的 4xx"}},
+                )
             # 幂等：同一 callbackId 重放原回执
             if callback_id in self.receipts:
                 return self.receipts[callback_id]
@@ -321,6 +356,9 @@ class ContractClient:
 
     def get_run(self, run_id: str) -> httpx.Response:
         return self._client.get(f"/v1/runs/{run_id}")
+
+    def set_limits(self, **limits: int) -> httpx.Response:
+        return self._client.put("/v1/admin/limits", json=limits)
 
     # ── 高层封装 ──
     def dispatch(

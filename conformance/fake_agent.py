@@ -30,7 +30,7 @@ badjson  输出非法 JSON 行                                        解析错�
 
 额外开关：
 
-- ``--tool-call NAME``  让引擎请求一次工具（仅 codex 形态承载；pi 的工具走 MCP 通道）
+- ``--tool-call NAME``  让引擎请求一次工具（codex 用 mcp_tool_call，pi 用 message content 的 toolCall 块）
 - ``--no-complete``     不交付结构化结果 → 对应 ``step_completed.status = missing_output``
 - ``--deltas N``        增量条数
 - ``--text TEXT``       最终文本内容（须是合法 JSON，才能被当作步骤输出解析）
@@ -104,6 +104,13 @@ def run_pi(args: argparse.Namespace, sid: str, text: str) -> None:
         )
     emit({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0}})
     content = [] if args.no_complete else [{"type": "text", "text": text}]
+    if args.tool_call:
+        # pi 形态的工具调用以 message content 块（toolCall）承载
+        content = content + [{
+            "type": "toolCall",
+            "name": args.tool_call,
+            "arguments": getattr(args, "tool_arg_obj", {}),
+        }]
     emit({"type": "message_end", "message": {"role": "assistant", "content": content}})
     emit({"type": "turn_end", "message": {"role": "assistant", "content": content}, "toolResults": []})
     emit({"type": "agent_end", "messages": []})

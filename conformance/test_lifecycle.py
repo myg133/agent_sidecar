@@ -123,3 +123,64 @@ def test_no_orphan_after_all_modes(sidecar, platform):
     finally:
         client.close()
 
+
+
+def _wait_settled(platform, run_id, timeout=20):
+    msgs = platform.wait_for(
+        lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+        timeout=timeout,
+    )
+    return [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+
+
+def test_run_view_terminal_status_succeeded(sidecar, platform):
+    """GET /v1/runs/{id} 的终态必须是契约枚举值 succeeded（不是 dispatching/completed）。"""
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        evt = _wait_settled(platform, run_id)
+        assert evt["runtimeStatus"] == "completed"
+        wait_for(lambda: run_view(client, run_id)["status"] == "succeeded", timeout=5, what="终态 succeeded")
+    finally:
+        client.close()
+
+
+def test_run_view_terminal_status_failed(sidecar, platform):
+    client = sidecar.start(mode="crash", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        evt = _wait_settled(platform, run_id)
+        assert evt["runtimeStatus"] == "failed"
+        wait_for(lambda: run_view(client, run_id)["status"] == "failed", timeout=5, what="终态 failed")
+    finally:
+        client.close()
+
+
+def test_run_view_terminal_status_cancelled(sidecar, platform):
+    client = sidecar.start(mode="slow", fmt="pi", extra=["--delay", "0.2"])
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        wait_for(lambda: run_view(client, run_id)["status"] != "dispatching", timeout=10, what="引擎进入 running")
+        assert client.cancel(run_id).status_code == 202
+        evt = _wait_settled(platform, run_id)
+        assert evt["runtimeStatus"] == "cancelled"
+        wait_for(lambda: run_view(client, run_id)["status"] == "cancelled", timeout=5, what="终态 cancelled")
+    finally:
+        client.close()
+
+
+def test_run_view_terminal_status_suspended(sidecar, platform):
+    """平台裁决 suspend → settled suspended，RunView 对应 waiting。"""
+    platform.step_action = "suspend"
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        evt = _wait_settled(platform, run_id)
+        assert evt["runtimeStatus"] == "suspended"
+        wait_for(lambda: run_view(client, run_id)["status"] == "waiting", timeout=5, what="终态 waiting")
+    finally:
+        client.close()

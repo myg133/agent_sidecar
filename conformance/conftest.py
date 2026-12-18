@@ -78,10 +78,19 @@ def sidecar(platform, tmp_path):
             self.proc: subprocess.Popen | None = None
             self.base_url: str | None = None
 
-        def start(self, mode: str = "normal", fmt: str = "pi", extra: list[str] | None = None) -> ContractClient:
+        def start(
+            self,
+            mode: str = "normal",
+            fmt: str = "pi",
+            extra: list[str] | None = None,
+            callback_token: str | None = None,
+        ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
+            platform_cfg: dict[str, Any] = {"callback_url": platform.callback_url}
+            if callback_token is not None:
+                platform_cfg["callback_token"] = callback_token
             cfg = {
-                "platform": {"callback_url": platform.callback_url},
+                "platform": platform_cfg,
                 "engines": {
                     "fake": {
                         "command": args,

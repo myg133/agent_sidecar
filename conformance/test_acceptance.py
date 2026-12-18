@@ -95,3 +95,77 @@ def test_cancel_results_in_settled_cancelled(sidecar, platform):
     finally:
         client.close()
 
+
+
+def test_v1_platform_still_accepted(client):
+    """旧平台（protocolVersion=1）仍受理：无状态多副本灰度期间两边可能并存。"""
+    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    resp = client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}", protocol_version=1)
+    assert resp.status_code == 202, resp.text
+
+
+def test_invalid_deadline_rejected(client):
+    """非法 deadlineAt → 422 INVALID_PAYLOAD（不得静默当成「无截止」）。"""
+    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    runtime = {
+        "engine": "fake",
+        "budgetSeconds": 30,
+        "deadlineAt": "not-a-date",
+    }
+    resp = client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}", runtime=runtime)
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["error"]["code"] == "INVALID_PAYLOAD"
+
+
+def test_trace_id_from_platform_is_propagated(sidecar, platform):
+    """平台传入的 traceId 必须贯穿 sidecar 产出的全部事件；缺省才回落 runId。"""
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        trace_id = f"tr_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(
+            run_id, f"att_{run_id}", f"ses_{run_id}", trace_id=trace_id
+        ).status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        for m in msgs:
+            if m.get("runId") == run_id:
+                assert m.get("traceId") == trace_id, f"事件未沿用平台 traceId: {m.get('traceId')}"
+    finally:
+        client.close()
+
+
+def test_cancel_finished_run_returns_stale_attempt(sidecar, platform):
+    """已终态的 run 不能再「取消」：返回 409 STALE_ATTEMPT。"""
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        assert any(m.get("kind") == "settled" and m.get("runId") == run_id for m in msgs)
+        resp = client.cancel(run_id)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["error"]["code"] == "STALE_ATTEMPT"
+    finally:
+        client.close()
+
+
+def test_outbound_callback_carries_configured_bearer_token(sidecar, platform):
+    """配置 platform.callback_token 后，全部出站回调必须带 Authorization: Bearer。"""
+    platform.require_bearer = "sidecar-secret"
+    client = sidecar.start(mode="normal", fmt="pi", callback_token="sidecar-secret")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        assert platform.auth_failures == 0, "出站回调未携带配置的 Bearer token"
+    finally:
+        client.close()

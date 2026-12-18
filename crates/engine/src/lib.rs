@@ -68,6 +68,24 @@ impl Parser for PiParser {
                     if !text.is_empty() {
                         self.output_text = Some(text);
                     }
+                    // pi 的工具调用以 content 块（`toolCall` / `tool_call` / `tool_use`）出现。
+                    // 之前这里只提取 text，工具调用被静默丢弃。
+                    for block in content {
+                        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(kind, "toolCall" | "tool_call" | "tool_use") {
+                            let tool_name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let args = block
+                                .get("arguments")
+                                .or_else(|| block.get("input"))
+                                .cloned()
+                                .unwrap_or(Value::Object(Default::default()));
+                            self.tool_calls.push(ToolCall { tool_name, args });
+                        }
+                    }
                 }
             }
             "agent_settled" => {
@@ -474,6 +492,17 @@ mod tests {
             .unwrap();
         assert_eq!(p.agent_session_id(), Some("th-1"));
         p.feed(r#"{"type":"item.started","item":{"id":"i1","type":"mcp_tool_call","server":"platform","tool":"read_customer","arguments":{"customerId":"c1"},"status":"in_progress"}}"#)
+            .unwrap();
+        let calls = p.take_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool_name, "read_customer");
+        assert_eq!(calls[0].args["customerId"], "c1");
+    }
+
+    #[test]
+    fn pi_captures_tool_call_blocks() {
+        let mut p = PiParser::default();
+        p.feed(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"read_customer","arguments":{"customerId":"c1"}}]}}"#)
             .unwrap();
         let calls = p.take_tool_calls();
         assert_eq!(calls.len(), 1);

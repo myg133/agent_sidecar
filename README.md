@@ -47,8 +47,9 @@ FDE_SIDECAR=python python conformance/run.py # 改测 Python 参考实现
 启动：
 
 ```bash
-target/release/agent-sidecar --config <engine-config.json> [--port 0] [--work-root <dir>]
+target/release/agent-sidecar --config <engine-config.json> [--host 127.0.0.1] [--port 0] [--work-root <dir>]
 # 打印：sidecar listening on http://127.0.0.1:9100
+# 容器 / K8s 部署用 --host 0.0.0.0（默认只绑本机）
 ```
 
 引擎配置（平台下发或版本化共享配置）：
@@ -91,11 +92,15 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
 
 - **控制面鉴权**：配置 `auth.bearer_tokens` 后，除 `/healthz` 外 `/v1/*`（含 `/v1/admin/*`）要求
   `Authorization: Bearer <token>`；常量时间比较，返回 401 `UNAUTHORIZED`；不配置时保持本地/测试默认不鉴权。
+- **出站回调鉴权**：配置 `platform.callback_token` 后，sidecar → 平台的每个回调都带
+  `Authorization: Bearer <token>`（不配置则不带）；用于平台侧验证 sidecar 身份。
 - **HTTPS 回调**：`cargo build --release --features tls` 启用可选 `ureq + rustls` 回调客户端，
   支持 `https://` 平台回调；默认构建仍为手写 `http://` 最小客户端，不增加默认依赖。
 - **并发/超时限额**：`/v1/admin/limits` 的 `concurrencyTotal`、`concurrencyPerEngine`、
   `timeoutSeconds` 现在**真正参与调度**——超并发返回 `429 TOO_MANY_RUNS` + `Retry-After: 1`；
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
+- **回调重试**：5xx / 429 / 网络错误用**同一请求体与同一 `callbackId`** 有界退避重试
+  （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
 - **万用引擎配置**：
   - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`；
   - 或配置 `"instruction_arg": true` 将 instruction 追加为最后参数；
@@ -152,9 +157,9 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `fake_agent.py` —— 假 agent，5 种模式（normal / slow / hang / crash / badjson）× 2 种真实 JSONL 形态（pi / codex）
 - `harness.py` —— 平台侧桩（兼客户端 + 回调服务端）+ 契约校验器
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
-- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py`
+- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）
 
-**当前状态：Rust 46/46、Python 参考实现 46/46。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 61/61、Python 参考实现 61/61。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
