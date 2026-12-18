@@ -107,10 +107,13 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   - 引擎可通过环境变量 `AGENT_SIDECAR_INSTRUCTION` 等读取当前步骤上下文；
   - 默认 `stdin=null`；新增 `generic`（别名 `jsonl`）parser 面向常见 stream-json 引擎（claude/cursor/gemini 等），
     原有 `pi`/`codex` 严格 parser 保留；
+  - 可选 `"tool_bridge": "stdin"`：保持引擎 stdin 管道，每次 `tool_call` 收到平台回执后
+    向引擎 stdin 写一行 JSON `{"type":"tool_result","toolName":...,"callbackId":...,"result"|"error":...}`
+    （引擎据此继续执行；不配置则保持 `stdin=null` 的既有行为）；
   - 多引擎示例见 [`examples/config.multi-engine.json`](examples/config.multi-engine.json)，
     鉴权示例见 [`examples/config.auth.json`](examples/config.auth.json)。
-- **内置 MCP 工具桥/`complete_step` 注入**仍属于后续能力：当前工具调用需引擎/外部代理自行产生
-  `tool_call` 或按输出 JSON 交付；内置 MCP bridge 计划作为可选 feature 提供。
+- **`complete_step` 注入/MCP server 侧实现**仍属于后续能力：`tool_bridge: "stdin"` 解决的是
+  「平台回执如何回到引擎」，引擎侧的 MCP 客户端/工具循环由引擎自己或外部代理提供。
 
 ---
 
@@ -159,7 +162,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）
 
-**当前状态：Rust 61/61、Python 参考实现 61/61。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 63/63、Python 参考实现 63/63。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---

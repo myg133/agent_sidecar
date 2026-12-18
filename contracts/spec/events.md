@@ -114,6 +114,18 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 > （`MCP tool call requires approval, but approval policy is never`）。
 > 安全性由外层容器/沙箱保证——**sidecar 应运行在隔离环境中**。
 
+### 引擎工具结果回注（可选，部署方配置）
+
+引擎配置 `"tool_bridge": "stdin"` 时，sidecar 保持引擎子进程 stdin 管道；每次 `tool_call`
+收到平台回执（`tool_result`）后，向引擎 stdin 写**一行 JSON**：
+
+```json
+{"type":"tool_result","toolName":"<工具名>","callbackId":"<本次 tool_call 的 callbackId>","result":{...}}
+```
+
+回执带 `error` 时该对象含 `"error"` 而非 `"result"`。引擎读到该行后按自己的工具循环继续
+输出，最终以正常结束标志退出。不配置 `tool_bridge` 时 stdin 为 null（既有行为）。
+
 ---
 
 ## 8. 信任等级（AI 面契约）

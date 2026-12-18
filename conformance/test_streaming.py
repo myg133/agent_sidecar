@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
+
 from conftest import pid_alive, run_view
 from harness import assert_event, wait_for
 
@@ -358,5 +360,42 @@ def test_tool_call_platform_4xx_is_delivery_failure(sidecar, platform):
             if m.get("kind") == "tool_call" and m.get("runId") == run_id
         ]
         assert len(calls) == 1, f"4xx 不应触发重试，实际尝试 {len(calls)} 次"
+    finally:
+        client.close()
+
+@pytest.mark.parametrize("fmt", ["pi", "codex"])
+def test_tool_result_delivered_to_engine_via_stdin_bridge(sidecar, platform, fmt):
+    """tool_bridge=stdin：tool_call 回执必须真正回注引擎，引擎据此完成最终输出。
+
+    这条用例证明「工具调用回路」是闭环的——平台回什么工具结果，引擎最终交付的
+    结构化输出里就能看到什么（fake_agent 把回注的 result 写进 summary.toolResult）。
+    """
+    platform.tool_result = {"ok": True, "customer": {"id": "c1", "name": "张三"}}
+    client = sidecar.start(
+        mode="normal",
+        fmt=fmt,
+        extra=["--tool-call", "read_customer", "--tool-loop"],
+        tool_bridge="stdin",
+    )
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        settled = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert settled["runtimeStatus"] == "completed", settled
+
+        calls = _events_of(platform, run_id, "tool_call")
+        assert calls, "未观察到 tool_call"
+        assert calls[0]["toolName"] == "read_customer"
+
+        done = _events_of(platform, run_id, "step_completed")
+        assert done, "引擎收到回注结果后未继续交付 step_completed"
+        assert done[0]["status"] == "submitted"
+        assert done[0]["output"].get("toolResult") == platform.tool_result, (
+            f"回注给引擎的 tool_result 没有体现在最终输出里: {done[0].get('output')}"
+        )
     finally:
         client.close()

@@ -30,7 +30,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 
@@ -59,6 +59,11 @@ pub struct EngineConfig {
     /// 追加为最后一个 argv。占位符支持 `{{instruction}}` / `{{input}}` / `{{stepRunId}}` / `{{sessionId}}`。
     #[serde(default)]
     pub instruction_arg: bool,
+    /// 工具结果回注通道（可选）：`"stdin"` 时保持引擎子进程 stdin 打开，
+    /// 每次 tool_call 收到平台回执后向 stdin 写一行 JSON（`type="tool_result"`）。
+    /// 不配 = `stdin=null`（既有行为，引擎自己处理工具或交付结构化结果）。
+    #[serde(default)]
+    pub tool_bridge: Option<String>,
 }
 
 /// 模型配置的环境变量映射（值是**变量名**，不是值本身）。
@@ -414,6 +419,15 @@ impl Sidecar {
                 "引擎命令为空",
             );
         }
+        if let Some(bridge) = engine_cfg.tool_bridge.as_deref() {
+            if bridge != "stdin" {
+                return err_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PAYLOAD",
+                    &format!("未知 tool_bridge: {bridge}（仅支持 stdin）"),
+                );
+            }
+        }
         // 非法 deadlineAt 不得被静默当成「无截止」——契约的时间戳是带 pattern 的必填格式。
         if let Some(raw) = req.runtime.deadline_at.as_deref() {
             if time::parse_rfc3339(raw).is_none() {
@@ -681,8 +695,14 @@ impl Sidecar {
         ));
         // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
+        // 配了 `tool_bridge: "stdin"` 时才保持 stdin 管道，用于回注 tool_result。
+        let tool_bridge_stdin = engine_cfg.tool_bridge.as_deref() == Some("stdin");
+        if tool_bridge_stdin {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         // 隔离工作目录
@@ -722,6 +742,11 @@ impl Sidecar {
         );
         *handle.status.write().await = "running".to_string();
 
+        // 工具结果回注通道：取出引擎 stdin（仅 tool_bridge=stdin 时存在）
+        let mut engine_stdin = {
+            let mut slot = handle.child.lock().await;
+            slot.as_mut().and_then(|c| c.stdin.take())
+        };
         let stdout = {
             let mut slot = handle.child.lock().await;
             slot.as_mut().and_then(|c| c.stdout.take())
@@ -882,9 +907,48 @@ impl Sidecar {
                 };
                 // 工具结果走 tool_call 的 HTTP 响应体（**平台 → sidecar 方向**），
                 // sidecar **不**再把它作为事件反向发回平台——否则同一份回执会被记两次。
-                let _ = reply.json();
+                let reply_value = reply.json();
+                // 需要回注引擎时：把 tool_result 写成一行 JSON 送入引擎 stdin
+                // （{type:"tool_result", toolName, callbackId, result|error}）。
+                if tool_bridge_stdin {
+                    if let Some(stdin) = engine_stdin.as_mut() {
+                        let mut out = serde_json::Map::new();
+                        out.insert("type".into(), json!("tool_result"));
+                        out.insert("toolName".into(), json!(tc.tool_name));
+                        if let Some(cb) = payload.get("callbackId").cloned() {
+                            out.insert("callbackId".into(), cb);
+                        }
+                        if let Some(result) =
+                            reply_value.as_ref().and_then(|v| v.get("result")).cloned()
+                        {
+                            out.insert("result".into(), result);
+                        }
+                        if let Some(error) =
+                            reply_value.as_ref().and_then(|v| v.get("error")).cloned()
+                        {
+                            out.insert("error".into(), error);
+                        }
+                        let mut line = Value::Object(out).to_string();
+                        line.push('\n');
+                        let write = async {
+                            stdin.write_all(line.as_bytes()).await?;
+                            stdin.flush().await
+                        }
+                        .await;
+                        if let Err(e) = write {
+                            self.kill_child(handle).await;
+                            return StepOutcome::Fail(ProtocolError::new(
+                                "ENGINE_TOOL_BRIDGE_FAILED",
+                                format!("向引擎 stdin 写入 tool_result 失败: {e}"),
+                            ));
+                        }
+                    }
+                }
             }
         }
+
+        // 步骤读循环结束 → 关掉引擎 stdin，让等待 EOF 的引擎可能退出。
+        drop(engine_stdin);
 
         // 等待引擎退出
         let exit_code = {
@@ -1427,6 +1491,7 @@ mod tests {
                 token: Some("PI_API_KEY".to_string()),
             }),
             instruction_arg: false,
+            tool_bridge: None,
         }
     }
 
@@ -1470,6 +1535,7 @@ mod tests {
             parser: "pi".to_string(),
             model_env: None,
             instruction_arg: false,
+            tool_bridge: None,
         };
         let runtime = runtime_with(
             Some("gpt-4o-mini"),
@@ -1599,6 +1665,7 @@ mod instruction_arg_tests {
             parser: "generic".into(),
             model_env: None,
             instruction_arg,
+            tool_bridge: None,
         }
     }
 

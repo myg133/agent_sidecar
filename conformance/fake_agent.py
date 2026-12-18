@@ -44,6 +44,7 @@ import os
 import sys
 import time
 import uuid
+from typing import Any
 
 MODES = ("normal", "slow", "hang", "crash", "badjson")
 FORMATS = ("pi", "codex")
@@ -69,6 +70,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--format", dest="fmt", choices=FORMATS, default="pi")
     ap.add_argument("--delay", type=float, default=0.05, help="slow 模式下每个事件的间隔秒")
     ap.add_argument("--tool-call", default=None, help="请求一次指定工具")
+    ap.add_argument("--tool-loop", action="store_true", help="发工具调用后等 sidecar 从 stdin 回注 tool_result 再继续")
     ap.add_argument("--tool-args", default=None, help="工具入参（JSON 字符串），用于越界边界用例")
     ap.add_argument("--no-complete", action="store_true", help="不交付结构化结果")
     ap.add_argument("--deltas", type=int, default=3, help="增量条数")
@@ -84,12 +86,37 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 # ── pi 形态 ──────────────────────────────────────────────────────────────
 
 
+def _await_tool_result() -> Any:
+    """等 sidecar 从 stdin 回注一行 tool_result JSON；读不到返回 None。"""
+    try:
+        line = sys.stdin.readline()
+    except Exception:
+        return None
+    if not line:
+        return None
+    try:
+        rec = json.loads(line)
+    except Exception:
+        return None
+    return rec.get("result")
+
+
 def run_pi(args: argparse.Namespace, sid: str, text: str) -> None:
     emit({"type": "session", "version": 3, "id": sid, "timestamp": _now(), "cwd": os.getcwd()})
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
     emit({"type": "message_start", "message": {"role": "user", "content": []}})
     emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+    if args.tool_loop and args.tool_call:
+        # 先发一次工具调用并等 sidecar 把平台回执写回 stdin，再继续产出最终文本
+        emit({"type": "message_end", "message": {"role": "assistant", "content": [{
+            "type": "toolCall",
+            "name": args.tool_call,
+            "arguments": getattr(args, "tool_arg_obj", {}),
+        }]}})
+        result = _await_tool_result()
+        if args.text is None:
+            text = json.dumps({"summary": "已收到", "toolResult": result}, ensure_ascii=False)
     emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
     for i in range(max(1, args.deltas)):
         emit(
@@ -104,7 +131,7 @@ def run_pi(args: argparse.Namespace, sid: str, text: str) -> None:
         )
     emit({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0}})
     content = [] if args.no_complete else [{"type": "text", "text": text}]
-    if args.tool_call:
+    if args.tool_call and not args.tool_loop:
         # pi 形态的工具调用以 message content 块（toolCall）承载
         content = content + [{
             "type": "toolCall",
@@ -138,20 +165,25 @@ def run_codex(args: argparse.Namespace, tid: str, text: str) -> None:
                 },
             }
         )
-        emit(
-            {
-                "type": "item.completed",
-                "item": {
-                    "id": "item_1",
-                    "type": "mcp_tool_call",
-                    "server": "platform",
-                    "tool": args.tool_call,
-                    "arguments": {},
-                    "result": {"content": [{"type": "text", "text": "ok"}]},
-                    "status": "completed",
-                },
-            }
-        )
+        if args.tool_loop:
+            result = _await_tool_result()
+            if args.text is None:
+                text = json.dumps({"summary": "已收到", "toolResult": result}, ensure_ascii=False)
+        else:
+            emit(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "item_1",
+                        "type": "mcp_tool_call",
+                        "server": "platform",
+                        "tool": args.tool_call,
+                        "arguments": {},
+                        "result": {"content": [{"type": "text", "text": "ok"}]},
+                        "status": "completed",
+                    },
+                }
+            )
     for i in range(max(1, args.deltas)):
         emit(
             {

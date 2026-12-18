@@ -229,6 +229,7 @@ class Run:
         self.pending: dict[str, threading.Event] = {}
         self.replies: dict[str, dict] = {}
         self.last_activity = time.time()
+        self.last_callback_id: str | None = None
 
     def await_reply(self, callback_id: str, timeout: float) -> dict | None:
         ev = threading.Event()
@@ -321,6 +322,7 @@ class Sidecar:
                 "callbackId": f"cb_{uuid.uuid4().hex[:12]}",
                 **payload,
             }
+            run.last_callback_id = msg["callbackId"]
             return self._post(self.platform_url, msg)
 
     # ── 受理 ──
@@ -336,6 +338,9 @@ class Sidecar:
         engine_name = runtime.get("engine")
         if engine_name not in self.engines:
             return 422, err("INVALID_PAYLOAD", f"未知 engine: {engine_name}")
+        tool_bridge = self.engines[engine_name].get("tool_bridge")
+        if tool_bridge not in (None, "stdin"):
+            return 422, err("INVALID_PAYLOAD", f"未知 tool_bridge: {tool_bridge}（仅支持 stdin）")
         if runtime.get("deadlineAt") is not None and _parse_deadline(runtime.get("deadlineAt")) is None:
             return 422, err("INVALID_PAYLOAD", f"deadlineAt 不是合法 RFC3339 时间戳: {runtime.get('deadlineAt')}")
 
@@ -454,9 +459,11 @@ class Sidecar:
 
         parser = PARSERS[cfg.get("parser", "pi")]()
         cmd = list(cfg["command"])
+        tool_bridge_stdin = cfg.get("tool_bridge") == "stdin"
         try:
             run.proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE if tool_bridge_stdin else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
@@ -506,6 +513,30 @@ class Sidecar:
                     if reply is None:
                         self._kill(run)
                         return {"kind": "fail", "error": err("PLATFORM_UNREACHABLE", "平台回调失败")}
+                    # 需要回注引擎时：把 tool_result 写成一行 JSON 送入引擎 stdin
+                    if tool_bridge_stdin and run.proc is not None and run.proc.stdin is not None:
+                        line: dict[str, Any] = {"type": "tool_result", "toolName": tc["toolName"]}
+                        if run.last_callback_id:
+                            line["callbackId"] = run.last_callback_id
+                        if "result" in reply:
+                            line["result"] = reply["result"]
+                        if "error" in reply:
+                            line["error"] = reply["error"]
+                        try:
+                            run.proc.stdin.write(json.dumps(line, ensure_ascii=False) + "\n")
+                            run.proc.stdin.flush()
+                        except Exception as exc:
+                            self._kill(run)
+                            return {
+                                "kind": "fail",
+                                "error": err("ENGINE_TOOL_BRIDGE_FAILED", f"向引擎 stdin 写入 tool_result 失败: {exc}"),
+                            }
+            # 步骤读循环结束 → 关掉引擎 stdin，让等待 EOF 的引擎可能退出
+            if run.proc is not None and run.proc.stdin is not None:
+                try:
+                    run.proc.stdin.close()
+                except Exception:
+                    pass
             rc = run.proc.wait(timeout=10) if run.proc else 0
             if run.cancel_requested:
                 return {"kind": "cancelled"}

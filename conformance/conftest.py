@@ -84,19 +84,18 @@ def sidecar(platform, tmp_path):
             fmt: str = "pi",
             extra: list[str] | None = None,
             callback_token: str | None = None,
+            tool_bridge: str | None = None,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
             platform_cfg: dict[str, Any] = {"callback_url": platform.callback_url}
             if callback_token is not None:
                 platform_cfg["callback_token"] = callback_token
+            engine_cfg: dict[str, Any] = {"command": args, "parser": fmt}
+            if tool_bridge is not None:
+                engine_cfg["tool_bridge"] = tool_bridge
             cfg = {
                 "platform": platform_cfg,
-                "engines": {
-                    "fake": {
-                        "command": args,
-                        "parser": fmt,
-                    }
-                },
+                "engines": {"fake": engine_cfg},
             }
             cfg_path = tmp_path / f"engine-{mode}-{fmt}.json"
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
