@@ -212,3 +212,27 @@ def test_sigterm_settles_active_run_cancelled(sidecar, platform):
         wait_for(lambda: not pid_alive(pid), timeout=10, what="引擎进程随 sidecar 退出被回收")
     finally:
         client.close()
+
+
+def test_raw_text_parser_streams_plain_lines_until_eof(sidecar, platform):
+    """raw_text parser：每行一段文本，无显式结束标志（EOF 即结束），无结构化输出。"""
+    client = sidecar.start(mode="normal", fmt="raw", parser="raw_text")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        msgs = platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        evt = [m for m in msgs if m.get("kind") == "settled" and m.get("runId") == run_id][0]
+        assert evt["runtimeStatus"] == "completed"
+        texts = [
+            m.get("text") for m in msgs
+            if m.get("kind") == "turn" and m.get("runId") == run_id and m.get("text")
+        ]
+        assert "第一行" in texts and "第二行" in texts, texts
+        done = [m for m in msgs if m.get("kind") == "step_completed" and m.get("runId") == run_id]
+        assert done, "缺少 step_completed"
+        assert done[0]["status"] == "missing_output", "纯文本不是结构化输出，应为 missing_output"
+    finally:
+        client.close()

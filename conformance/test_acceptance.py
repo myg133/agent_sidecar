@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from conftest import run_view
-from harness import assert_event, wait_for
+from harness import ContractClient, assert_event, wait_for
 
 
 def test_dispatch_accepted(client):
@@ -68,6 +68,8 @@ def test_capabilities_self_describe(client):
     # schema 子集白名单必须被声明，平台据此在发布期拒绝越界 schema
     assert "additionalProperties" in caps["schemaKeywords"]
     assert "enum" in caps["schemaKeywords"]
+    # supportsResume 必须诚实上报：未配置 resume_args 的引擎为 false
+    assert all(e.get("supportsResume") is False for e in caps["engines"]), caps["engines"]
 
 
 def test_cancel_results_in_settled_cancelled(sidecar, platform):
@@ -167,5 +169,76 @@ def test_outbound_callback_carries_configured_bearer_token(sidecar, platform):
             timeout=20,
         )
         assert platform.auth_failures == 0, "出站回调未携带配置的 Bearer token"
+    finally:
+        client.close()
+
+
+def test_get_run_attempt_id_query(sidecar, platform):
+    """GET /v1/runs/{id}?attemptId=：匹配当前 attempt → 200；不匹配 → 404。"""
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        attempt = f"att_{run_id}"
+        assert client.dispatch(run_id, attempt, f"ses_{run_id}").status_code == 202
+        platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        ok = client.get_run(run_id, attempt_id=attempt)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["attemptId"] == attempt
+        assert ok.json().get("startedAt"), "startedAt 应当被填充（RFC3339）"
+        wrong = client.get_run(run_id, attempt_id="att_other_attempt")
+        assert wrong.status_code == 404, wrong.text
+    finally:
+        client.close()
+
+
+def test_metrics_exposes_runs_and_callbacks(sidecar, platform):
+    """/metrics：Prometheus 文本格式，暴露活跃 run、settled 计数与回调投递计数。"""
+    client = sidecar.start(mode="normal", fmt="pi")
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        assert client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+        platform.wait_for(
+            lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+            timeout=20,
+        )
+        resp = client.metrics()
+        assert resp.status_code == 200, resp.text
+        assert "text/plain" in resp.headers.get("content-type", "")
+        text = resp.text
+        assert "sidecar_runs_active 0" in text, text
+        assert 'sidecar_runs_settled_total{status="completed"} 1' in text, text
+        assert 'sidecar_callbacks_total{outcome="delivered"}' in text, text
+        assert 'sidecar_callbacks_total{outcome="failed"} 0' in text, text
+    finally:
+        client.close()
+
+
+def test_inbound_bearer_auth(sidecar, platform):
+    """配置 auth.bearer_tokens：/v1/*（含 admin、/metrics）要 Bearer，/healthz 公开。"""
+    client = sidecar.start(mode="normal", fmt="pi", auth_tokens=["s3cret"])
+    try:
+        run_id = f"run_{uuid.uuid4().hex[:8]}"
+        unauth = client.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}")
+        assert unauth.status_code == 401, unauth.text
+        assert unauth.json()["error"]["code"] == "UNAUTHORIZED"
+        assert client.capabilities().status_code == 401
+        assert client.metrics().status_code == 401
+        # /healthz 永远公开
+        assert client._client.get("/healthz").status_code == 200
+
+        authed = ContractClient(client.base_url, token="s3cret")
+        try:
+            assert authed.dispatch(run_id, f"att_{run_id}", f"ses_{run_id}").status_code == 202
+            platform.wait_for(
+                lambda ms: any(m.get("kind") == "settled" and m.get("runId") == run_id for m in ms),
+                timeout=20,
+            )
+            assert authed.capabilities().status_code == 200
+            assert authed.metrics().status_code == 200
+        finally:
+            authed.close()
     finally:
         client.close()

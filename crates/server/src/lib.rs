@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use agent_sidecar_contracts::*;
 use agent_sidecar_core::platform_client::{HttpResponse, PlatformClient};
 use agent_sidecar_core::{ids, time, EventFactory};
 use agent_sidecar_lifecycle::{RunRecord, WorkRoot};
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
+use tracing::{info, warn};
 
 // ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -264,6 +265,18 @@ pub struct Sidecar {
     /// 当前活跃 run 的准入计数（total / per-engine）；用于真正执行 limits。
     pub admission: Mutex<Admission>,
     pub work_root: WorkRoot,
+    /// 轻量进程内计数（`/metrics` 出口；不承诺跨重启持久化）。
+    pub metrics: Metrics,
+}
+
+#[derive(Debug, Default)]
+pub struct Metrics {
+    pub settled_completed: AtomicU64,
+    pub settled_failed: AtomicU64,
+    pub settled_cancelled: AtomicU64,
+    pub settled_suspended: AtomicU64,
+    pub callbacks_delivered: AtomicU64,
+    pub callbacks_failed: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -365,6 +378,7 @@ impl Sidecar {
             limits: RwLock::new(Limits::default()),
             admission: Mutex::new(Admission::default()),
             work_root,
+            metrics: Metrics::default(),
         })
     }
 
@@ -378,7 +392,24 @@ impl Sidecar {
         if handle.settled_emitted.load(Ordering::SeqCst) {
             return None;
         }
-        self.client.post(&event.to_string()).await
+        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
+        self.send_callback(kind, &event.to_string()).await
+    }
+
+    /// 统一回调出口：计数 + 失败可观测（不记录事件正文，避免泄漏模型输出）。
+    async fn send_callback(&self, kind: &str, body: &str) -> Option<HttpResponse> {
+        let resp = self.client.post(body).await;
+        if resp.is_some() {
+            self.metrics
+                .callbacks_delivered
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics
+                .callbacks_failed
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(kind, "callback delivery failed");
+        }
+        resp
     }
 
     /// 受理。
@@ -492,6 +523,12 @@ impl Sidecar {
         let old = { self.runs.read().await.get(&req.run_id).cloned() };
         if let Some(old) = old {
             if !old.finished.load(Ordering::SeqCst) {
+                info!(
+                    run_id = %req.run_id,
+                    old_attempt = %old.attempt_id,
+                    new_attempt = %req.attempt_id,
+                    "superseding active attempt"
+                );
                 old.cancel.store(true, Ordering::SeqCst);
                 self.kill_child(&old).await;
                 self.settle(&old, "cancelled", None, None).await;
@@ -594,6 +631,12 @@ impl Sidecar {
             let mut runs = self.runs.write().await;
             runs.insert(req.run_id.clone(), handle.clone());
         }
+        info!(
+            run_id = %req.run_id,
+            attempt_id = %req.attempt_id,
+            engine = %req.runtime.engine,
+            "run accepted"
+        );
 
         let sidecar = self.clone();
         tokio::spawn(async move {
@@ -995,7 +1038,7 @@ impl Sidecar {
                 "无法确认引擎退出状态",
             )),
             Some(_) => {
-                if !parser.finished() {
+                if !parser.finished() && !parser.finished_on_eof() {
                     return StepOutcome::Fail(ProtocolError::new(
                         "AGENT_OUTPUT_INVALID",
                         format!("引擎未给出结束标志{}", stderr_suffix(&stderr_tail)),
@@ -1116,6 +1159,21 @@ impl Sidecar {
             return;
         }
         *handle.status.write().await = runtime_status.to_string();
+        match runtime_status {
+            "completed" => self
+                .metrics
+                .settled_completed
+                .fetch_add(1, Ordering::Relaxed),
+            "cancelled" => self
+                .metrics
+                .settled_cancelled
+                .fetch_add(1, Ordering::Relaxed),
+            "suspended" => self
+                .metrics
+                .settled_suspended
+                .fetch_add(1, Ordering::Relaxed),
+            _ => self.metrics.settled_failed.fetch_add(1, Ordering::Relaxed),
+        };
         let mut e = handle.factory().await.event(EventKind::Settled);
         e.runtime_status = Some(match runtime_status {
             "completed" => CallbackEventRuntimeStatus::Completed,
@@ -1127,8 +1185,14 @@ impl Sidecar {
         e.usage = usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
         if !handle.settled_emitted.swap(true, Ordering::SeqCst) {
-            self.client.post(&payload.to_string()).await;
+            self.send_callback("settled", &payload.to_string()).await;
         }
+        info!(
+            run_id = %handle.run_id,
+            attempt_id = %handle.attempt_id,
+            status = runtime_status,
+            "run settled"
+        );
 
         // 终态历史有界：只留最近的一部分 handle，防止长期 1:N 运行下内存无限增长。
         let mut runs = self.runs.write().await;
@@ -1179,9 +1243,11 @@ impl Sidecar {
             if alive {
                 killed += 1;
             }
+            // 先置 cancel 再杀进程：否则 drive 任务可能先看到 EOF/cancel=false，
+            // 把这次退出误判成引擎异常退出（ENGINE_EXIT_UNKNOWN → failed）。
+            handle.cancel.store(true, Ordering::SeqCst);
             self.kill_child(&handle).await;
             self.release_admission(&handle).await;
-            handle.cancel.store(true, Ordering::SeqCst);
             let sc = self.clone();
             let h = handle.clone();
             tasks.push(tokio::spawn(async move {
@@ -1197,6 +1263,9 @@ impl Sidecar {
         for task in tasks {
             let _ = task.await;
         }
+        if killed > 0 {
+            info!(killed, "shutdown: killed active runs");
+        }
         killed
     }
 }
@@ -1210,11 +1279,34 @@ async fn post_runs(
     sc.dispatch(body).await
 }
 
-async fn get_run(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -> Response {
+#[derive(Debug, Deserialize)]
+struct AttemptQuery {
+    #[serde(rename = "attemptId", default)]
+    attempt_id: Option<String>,
+}
+
+async fn get_run(
+    State(sc): State<Shared>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(query): Query<AttemptQuery>,
+) -> Response {
     let handle = { sc.runs.read().await.get(&run_id).cloned() };
     let Some(handle) = handle else {
         return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
     };
+    // 指定 attempt：本实例只跟踪最新 attempt，指定值不匹配 → 404（与「缺省返回最近一次」一致）
+    if let Some(want) = query.attempt_id.as_deref() {
+        if want != handle.attempt_id {
+            return err_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                &format!(
+                    "{run_id} 的 attempt {want} 不在本实例（当前 attempt={}）",
+                    handle.attempt_id
+                ),
+            );
+        }
+    }
     let status = handle.status.read().await.clone();
     let agent_session_id = handle.agent_session_id.read().await.clone();
     let view = RunView {
@@ -1227,7 +1319,7 @@ async fn get_run(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -
         engine: Some(handle.runtime.engine.clone()),
         agent_session_id,
         pid: Some(handle.pid.load(Ordering::SeqCst)),
-        started_at: None,
+        started_at: Some(time::format_rfc3339(handle.started_unix)),
         usage: None,
     };
     ok_json(view)
@@ -1316,7 +1408,7 @@ async fn get_capabilities(State(sc): State<Shared>) -> Response {
             version: None,
             parser: Some(cfg.parser.clone()),
             available: true,
-            supports_resume: None,
+            supports_resume: Some(!cfg.resume_args.is_empty()),
         })
         .collect();
     let limits = (*sc.limits.read().await).clone();
@@ -1352,7 +1444,7 @@ async fn get_admin_engines(State(sc): State<Shared>) -> Response {
             version: None,
             parser: Some(cfg.parser.clone()),
             available: true,
-            supports_resume: None,
+            supports_resume: Some(!cfg.resume_args.is_empty()),
         })
         .collect();
     ok_json(json!({"items": engines}))
@@ -1474,6 +1566,42 @@ async fn auth_middleware(State(sc): State<Shared>, request: Request, next: Next)
     }
 }
 
+/// Prometheus 文本格式的轻量指标（进程内计数，不跨重启持久化）。
+async fn get_metrics(State(sc): State<Shared>) -> Response {
+    let active = sc.admission.lock().await.total;
+    let m = &sc.metrics;
+    let body = format!(
+        "# HELP sidecar_runs_active 当前活跃（已准入）的 run 数\n\
+# TYPE sidecar_runs_active gauge\n\
+sidecar_runs_active {active}\n\
+# HELP sidecar_runs_settled_total 已收敛 run 计数\n\
+# TYPE sidecar_runs_settled_total counter\n\
+sidecar_runs_settled_total{{status=\"completed\"}} {c}\n\
+sidecar_runs_settled_total{{status=\"failed\"}} {f}\n\
+sidecar_runs_settled_total{{status=\"cancelled\"}} {x}\n\
+sidecar_runs_settled_total{{status=\"suspended\"}} {s}\n\
+# HELP sidecar_callbacks_total 回调投递计数\n\
+# TYPE sidecar_callbacks_total counter\n\
+sidecar_callbacks_total{{outcome=\"delivered\"}} {d}\n\
+sidecar_callbacks_total{{outcome=\"failed\"}} {e}\n",
+        c = m.settled_completed.load(Ordering::Relaxed),
+        f = m.settled_failed.load(Ordering::Relaxed),
+        x = m.settled_cancelled.load(Ordering::Relaxed),
+        s = m.settled_suspended.load(Ordering::Relaxed),
+        d = m.callbacks_delivered.load(Ordering::Relaxed),
+        e = m.callbacks_failed.load(Ordering::Relaxed),
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
 /// 组装 HTTP 路由。
 pub fn router(state: Shared) -> Router {
     let protected = Router::new()
@@ -1487,6 +1615,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/admin/runs", get(get_admin_runs))
         .route("/v1/admin/runs/:run_id/kill", post(post_admin_kill))
         .route("/v1/admin/limits", put(put_admin_limits))
+        .route("/metrics", get(get_metrics))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

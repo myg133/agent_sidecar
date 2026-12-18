@@ -329,9 +329,10 @@ def _iso(ts: float) -> str:
 class ContractClient:
     """平台侧调用 sidecar 的 HTTP 客户端。"""
 
-    def __init__(self, base_url: str, timeout: float = 15.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 15.0, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(base_url=self.base_url, timeout=timeout)
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers=headers)
 
     def close(self) -> None:
         self._client.close()
@@ -354,8 +355,12 @@ class ContractClient:
     def capabilities(self) -> httpx.Response:
         return self._client.get("/v1/capabilities")
 
-    def get_run(self, run_id: str) -> httpx.Response:
-        return self._client.get(f"/v1/runs/{run_id}")
+    def get_run(self, run_id: str, attempt_id: str | None = None) -> httpx.Response:
+        params = {"attemptId": attempt_id} if attempt_id else None
+        return self._client.get(f"/v1/runs/{run_id}", params=params)
+
+    def metrics(self) -> httpx.Response:
+        return self._client.get("/metrics")
 
     def set_limits(self, **limits: int) -> httpx.Response:
         return self._client.put("/v1/admin/limits", json=limits)

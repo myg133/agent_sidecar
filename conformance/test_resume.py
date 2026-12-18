@@ -25,6 +25,9 @@ def test_engine_session_resumed_via_runtime_agent_session_id(sidecar, platform):
         resume_args=["--resume-from", "{{agentSessionId}}"],
     )
     try:
+        caps = client.capabilities().json()
+        eng = [e for e in caps["engines"] if e["name"] == "fake"][0]
+        assert eng.get("supportsResume") is True, "配置了 resume_args 的引擎应上报 supportsResume=true"
         session_id = f"ses_{uuid.uuid4().hex[:8]}"
         run1 = f"run_{uuid.uuid4().hex[:8]}"
         assert client.dispatch(run1, f"att_{run1}", session_id).status_code == 202

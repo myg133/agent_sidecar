@@ -47,7 +47,7 @@ import uuid
 from typing import Any
 
 MODES = ("normal", "slow", "hang", "crash", "badjson")
-FORMATS = ("pi", "codex")
+FORMATS = ("pi", "codex", "raw")
 
 
 def _now() -> str:
@@ -204,6 +204,20 @@ def run_codex(args: argparse.Namespace, tid: str, text: str) -> None:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.fmt == "raw":
+        # 纯文本输出（raw_text parser）：每行一段文本，无 JSON、无显式结束标志
+        raw = args.text if args.text is not None else "第一行\n第二行"
+        for line in raw.splitlines():
+            emit_raw(line)
+            if args.mode == "slow":
+                time.sleep(args.delay)
+        if args.mode == "hang":
+            while True:
+                time.sleep(0.2)
+        if args.mode == "crash":
+            os._exit(3)
+        return 0
+
     sid = args.resume_from or str(uuid.uuid4())
     text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)
 

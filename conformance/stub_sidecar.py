@@ -39,6 +39,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 PROTOCOL_VERSION = 2
 #: 本桩受理的协议版本。v2 引入 runtime.baseUrl 与「令牌可注入引擎进程」的语义；
@@ -201,7 +202,28 @@ class CodexParser:
         return out
 
 
-PARSERS = {"pi": PiParser, "codex": CodexParser}
+class RawTextParser:
+    """纯文本输出：每行一段文本；无会话 id；EOF 即结束（无显式结束标志）。"""
+
+    name = "raw_text"
+
+    def __init__(self) -> None:
+        self.agent_session_id: str | None = None
+        self.output_text: str | None = None
+        self.lines: list[str] = []
+        self.tool_calls: list[dict] = []
+        self.finished = True  # EOF 即结束
+
+    def feed(self, line: str) -> list[dict]:
+        text = line.rstrip("\r")
+        if not text:
+            return []
+        self.lines.append(text)
+        self.output_text = "\n".join(self.lines)
+        return [{"type": "text", "text": text}]
+
+
+PARSERS = {"pi": PiParser, "codex": CodexParser, "raw_text": RawTextParser}
 
 
 # ── 运行单元 ─────────────────────────────────────────────────────────────
@@ -229,6 +251,7 @@ class Run:
         self.pending: dict[str, threading.Event] = {}
         self.replies: dict[str, dict] = {}
         self.last_activity = time.time()
+        self.started_at = now_iso()
         self.last_callback_id: str | None = None
 
     def await_reply(self, callback_id: str, timeout: float) -> dict | None:
@@ -264,6 +287,15 @@ class Sidecar:
         self.attempt_bodies: dict[str, str] = {}  # attemptId -> 请求体指纹
         self.limits: dict[str, int] = {"concurrencyTotal": 8, "concurrencyPerEngine": 4, "timeoutSeconds": 600}
         self.lock = threading.Lock()
+        self.stats_lock = threading.Lock()
+        self.metrics: dict[str, int] = {
+            "settled_completed": 0,
+            "settled_failed": 0,
+            "settled_cancelled": 0,
+            "settled_suspended": 0,
+            "callbacks_delivered": 0,
+            "callbacks_failed": 0,
+        }
 
     # ── HTTP 出站（回调平台）──
     def _post(self, url: str, payload: dict, attempts: int = 4) -> dict | None:
@@ -323,7 +355,13 @@ class Sidecar:
                 **payload,
             }
             run.last_callback_id = msg["callbackId"]
-            return self._post(self.platform_url, msg)
+            reply = self._post(self.platform_url, msg)
+            with self.stats_lock:
+                if reply is not None:
+                    self.metrics["callbacks_delivered"] += 1
+                else:
+                    self.metrics["callbacks_failed"] += 1
+            return reply
 
     # ── 受理 ──
     def dispatch(self, body: dict) -> tuple[int, dict]:
@@ -657,6 +695,14 @@ class Sidecar:
                 return
             run.finished = True
             run.status = status
+            with self.stats_lock:
+                key = {
+                    "completed": "settled_completed",
+                    "failed": "settled_failed",
+                    "cancelled": "settled_cancelled",
+                    "suspended": "settled_suspended",
+                }.get(status, "settled_failed")
+                self.metrics[key] += 1
             payload: dict[str, Any] = {"runtimeStatus": status}
             if error:
                 # err() 返回 {"error": {...}}，取内层以符合契约的 Error 结构
@@ -715,11 +761,37 @@ class Sidecar:
             self._settle(run, "cancelled", None)
         return leaked
 
+    def metrics_text(self) -> str:
+        with self.lock:
+            active = sum(1 for r in self.runs.values() if not r.finished)
+        with self.stats_lock:
+            m = dict(self.metrics)
+        return (
+            "# HELP sidecar_runs_active 当前活跃（已准入）的 run 数\n"
+            "# TYPE sidecar_runs_active gauge\n"
+            f"sidecar_runs_active {active}\n"
+            "# HELP sidecar_runs_settled_total 已收敛 run 计数\n"
+            "# TYPE sidecar_runs_settled_total counter\n"
+            f'sidecar_runs_settled_total{{status="completed"}} {m["settled_completed"]}\n'
+            f'sidecar_runs_settled_total{{status="failed"}} {m["settled_failed"]}\n'
+            f'sidecar_runs_settled_total{{status="cancelled"}} {m["settled_cancelled"]}\n'
+            f'sidecar_runs_settled_total{{status="suspended"}} {m["settled_suspended"]}\n'
+            "# HELP sidecar_callbacks_total 回调投递计数\n"
+            "# TYPE sidecar_callbacks_total counter\n"
+            f'sidecar_callbacks_total{{outcome="delivered"}} {m["callbacks_delivered"]}\n'
+            f'sidecar_callbacks_total{{outcome="failed"}} {m["callbacks_failed"]}\n'
+        )
+
     def capabilities(self) -> dict:
         return {
             "protocolVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
             "engines": [
-                {"name": name, "parser": cfg.get("parser", "pi"), "available": True}
+                {
+                    "name": name,
+                    "parser": cfg.get("parser", "pi"),
+                    "available": True,
+                    "supportsResume": bool(cfg.get("resume_args")),
+                }
                 for name, cfg in self.engines.items()
             ],
             "schemaKeywords": [
@@ -754,6 +826,30 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_text(self, status: int, text: str, content_type: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self, sc: "Sidecar") -> bool:
+        tokens = (sc.config.get("auth") or {}).get("bearer_tokens") or []
+        if not tokens:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            return False
+        return auth[len("Bearer "):].strip() in tokens
+
+    def _reject_unauthorized(self) -> None:
+        self._send(
+            401,
+            err("UNAUTHORIZED", "缺少或无效的 Bearer token"),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     def _read_json(self) -> Any:
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -764,29 +860,57 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         sc: Sidecar = self.server.sidecar  # type: ignore[attr-defined]
+        if self.path.startswith("/healthz"):
+            self._send(200, {"ok": True})
+            return
+        if not self._authorized(sc):
+            self._reject_unauthorized()
+            return
         if self.path.startswith("/v1/capabilities"):
             self._send(200, sc.capabilities())
+        elif self.path.startswith("/metrics"):
+            self._send_text(200, sc.metrics_text(), "text/plain; version=0.0.4; charset=utf-8")
         elif self.path.startswith("/v1/runs/"):
-            run_id = self.path.rsplit("/", 1)[-1]
+            split = urlsplit(self.path)
+            parts = [p for p in split.path.split("/") if p]
+            run_id = parts[2] if len(parts) >= 3 else ""
             run = sc.runs.get(run_id)
             if run is None:
                 self._send(404, err("NOT_FOUND", run_id))
-            else:
-                self._send(200, {
-                    "runId": run.run_id, "attemptId": run.attempt_id,
-                    "status": _view_status(run.status),
-                    "sessionId": run.session_id,
-                    "pid": run.proc.pid if run.proc else None,
-                })
-        elif self.path.startswith("/healthz"):
-            self._send(200, {"ok": True})
+                return
+            want = (parse_qs(split.query).get("attemptId") or [None])[0]
+            if want is not None and want != run.attempt_id:
+                self._send(404, err("NOT_FOUND", f"{run_id} 的 attempt {want} 不在本实例"))
+                return
+            self._send(200, {
+                "runId": run.run_id, "attemptId": run.attempt_id,
+                "status": _view_status(run.status),
+                "sessionId": run.session_id,
+                "startedAt": run.started_at,
+                "pid": run.proc.pid if run.proc else None,
+            })
+        elif self.path.startswith("/v1/admin/runs"):
+            self._send(200, {"items": [
+                {"runId": r.run_id, "attemptId": r.attempt_id, "sessionId": r.session_id,
+                 "status": _view_status(r.status)}
+                for r in sc.runs.values()
+            ]})
+        elif self.path.startswith("/v1/admin/engines"):
+            self._send(200, {"items": [
+                {"name": name, "parser": cfg.get("parser", "pi"), "available": True,
+                 "supportsResume": bool(cfg.get("resume_args"))}
+                for name, cfg in sc.engines.items()
+            ]})
         else:
             self._send(404, err("NOT_FOUND", self.path))
 
     def do_PUT(self) -> None:  # noqa: N802
         sc: Sidecar = self.server.sidecar  # type: ignore[attr-defined]
+        body = self._read_json()  # 先读掉请求体，避免 keep-alive 连接错位
+        if not self._authorized(sc):
+            self._reject_unauthorized()
+            return
         if self.path.startswith("/v1/admin/limits"):
-            body = self._read_json()
             with sc.lock:
                 for key in ("concurrencyTotal", "concurrencyPerEngine", "timeoutSeconds"):
                     if isinstance(body.get(key), int):
@@ -798,8 +922,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         sc: Sidecar = self.server.sidecar  # type: ignore[attr-defined]
+        body = self._read_json()  # 先读掉请求体，避免 keep-alive 连接错位
+        if not self._authorized(sc):
+            self._reject_unauthorized()
+            return
         parts = [p for p in self.path.split("/") if p]
-        body = self._read_json()
         if parts[:2] == ["v1", "runs"] and len(parts) == 2:
             status, payload = sc.dispatch(body)
             headers = {"Retry-After": "1"} if status == 429 else None

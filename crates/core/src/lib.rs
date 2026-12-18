@@ -45,6 +45,10 @@ pub trait Parser: Send + Sync {
     fn output_text(&self) -> Option<&str>;
     /// 引擎是否已给出结束标志。
     fn finished(&self) -> bool;
+    /// EOF 是否等价于正常结束（`raw_text` 这类没有显式结束标志的 parser）。
+    fn finished_on_eof(&self) -> bool {
+        false
+    }
     /// 取出待发起的工具调用。
     fn take_tool_calls(&mut self) -> Vec<ToolCall>;
 }

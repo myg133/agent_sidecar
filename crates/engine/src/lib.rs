@@ -448,11 +448,53 @@ impl Parser for GenericParser {
     }
 }
 
+/// 纯文本输出解析器：每行一段文本，无会话 id，EOF 即正常结束。
+///
+/// 对应契约 `events.md` §7 的 `raw_text`（无结构化输出 → step_completed 为 `missing_output`）。
+#[derive(Debug, Default)]
+pub struct RawTextParser {
+    output_text: Option<String>,
+    lines: Vec<String>,
+}
+
+impl Parser for RawTextParser {
+    fn feed(&mut self, line: &str) -> Result<Vec<EngineEvent>, ParseError> {
+        let text = line.trim_end_matches('\r');
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.lines.push(text.to_string());
+        self.output_text = Some(self.lines.join("\n"));
+        Ok(vec![EngineEvent::Text(text.to_string())])
+    }
+
+    fn agent_session_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn output_text(&self) -> Option<&str> {
+        self.output_text.as_deref()
+    }
+
+    fn finished(&self) -> bool {
+        false
+    }
+
+    fn finished_on_eof(&self) -> bool {
+        true
+    }
+
+    fn take_tool_calls(&mut self) -> Vec<ToolCall> {
+        Vec::new()
+    }
+}
+
 /// 按名字造 parser。
 pub fn by_name(name: &str) -> Option<Box<dyn Parser>> {
     match name {
         "pi" => Some(Box::new(PiParser::default())),
         "codex" => Some(Box::new(CodexParser::default())),
+        "raw_text" => Some(Box::new(RawTextParser::default())),
         "generic" | "jsonl" => Some(Box::new(GenericParser::default())),
         _ => None,
     }
@@ -539,6 +581,19 @@ mod tests {
 #[cfg(test)]
 mod generic_parser_tests {
     use super::*;
+
+    #[test]
+    fn raw_text_streams_lines_and_finishes_on_eof() {
+        let mut p = RawTextParser::default();
+        assert!(p.finished_on_eof(), "raw_text 无显式结束标志，EOF 即结束");
+        assert_eq!(p.agent_session_id(), None);
+        let evs = p.feed("第一行").unwrap();
+        assert_eq!(evs, vec![EngineEvent::Text("第一行".to_string())]);
+        p.feed("第二行").unwrap();
+        assert_eq!(p.output_text(), Some("第一行\n第二行"));
+        assert!(!p.finished());
+        assert!(p.take_tool_calls().is_empty());
+    }
 
     #[test]
     fn generic_parses_assistant_tool_and_result() {

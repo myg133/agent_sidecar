@@ -58,6 +58,16 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() {
+    // 结构化日志：默认只输出本 sidecar 的 info+（写 stderr）；可用 RUST_LOG 覆盖。
+    // 不记录事件正文 / 令牌 / instruction，避免泄漏模型输出与凭据。
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("agent_sidecar_server=info,agent_sidecar=info,warn")
+    });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

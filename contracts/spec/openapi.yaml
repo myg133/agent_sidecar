@@ -358,7 +358,10 @@ components:
         sessionId: { $ref: './envelope.schema.json#/$defs/Id' }
         status:
           enum: [dispatching, running, settling, waiting, succeeded, failed, cancelled]
-        leaseUntil: { type: string, format: date-time }
+        leaseUntil:
+          type: string
+          format: date-time
+          description: 保留字段：当前实现不填（租约真相在平台侧）。
         engine: { type: string }
         agentSessionId: { type: string }
         pid:
@@ -367,7 +370,9 @@ components:
           maximum: 4294967295
           description: 引擎进程 PID（运维与孤儿回收用）。
         startedAt: { type: string, format: date-time }
-        usage: { $ref: './envelope.schema.json#/$defs/Usage' }
+        usage:
+          $ref: './envelope.schema.json#/$defs/Usage'
+          # 保留字段：当前实现不填（待从引擎输出抽取 usage 后填充）
 
     Capabilities:
       type: object
@@ -396,8 +401,10 @@ components:
         name: { type: string }
         available: { type: boolean }
         version: { type: string }
-        parser: { type: string, description: 'pi | codex | raw_text' }
-        supportsResume: { type: boolean }
+        parser: { type: string, description: 'pi | codex | raw_text | generic（别名 jsonl）' }
+        supportsResume:
+          type: boolean
+          description: 引擎是否配置了 resume_args（可接受 runtime.agentSessionId 恢复原会话）。
 
     Limits:
       type: object

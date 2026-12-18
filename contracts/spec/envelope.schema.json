@@ -87,7 +87,8 @@
         },
         "engineVersion": {
           "type": "string",
-          "maxLength": 40
+          "maxLength": 40,
+          "description": "保留字段：sidecar 当前不消费（仅作平台记录；能力面 version 由部署配置决定）。"
         },
         "modelId": {
           "type": "string",
@@ -123,11 +124,13 @@
         },
         "maxTokens": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "保留字段：sidecar 当前不消费（不改变执行上限）；需要约束时由平台/引擎配置施加。"
         },
         "maxCost": {
           "type": "number",
-          "minimum": 0
+          "minimum": 0,
+          "description": "保留字段：sidecar 当前不消费。"
         },
         "agentSessionId": {
           "type": "string",

@@ -101,6 +101,11 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   timeout 作为 attempt 的截止/预算上限。默认 8/4/600 不改变既有行为。
 - **回调重试**：5xx / 429 / 网络错误用**同一请求体与同一 `callbackId`** 有界退避重试
   （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
+- **可观测性**：
+  - `/metrics`（Prometheus 文本格式）：`sidecar_runs_active`、`sidecar_runs_settled_total{status}`、
+    `sidecar_callbacks_total{outcome}`（进程内计数，不跨重启持久化；受 `auth.bearer_tokens` 保护）；
+  - **结构化日志**：`tracing` 输出到 stderr，默认 `agent_sidecar_server=info,warn`，可用 `RUST_LOG` 覆盖；
+    只记录生命周期（受理 / 取代 / 收敛 / 退出 / 回调失败），不记录事件正文、令牌与 instruction。
 - **万用引擎配置**：
   - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`；
   - 或配置 `"instruction_arg": true` 将 instruction 追加为最后参数；
@@ -165,7 +170,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
 
-**当前状态：Rust 66/66、Python 参考实现 66/66。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 70/70、Python 参考实现 70/70。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---

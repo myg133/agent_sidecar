@@ -35,6 +35,18 @@
 | `settled` | sidecar → 平台 | 回调 / SSE | — | `ack` |
 | `audit` | sidecar → 平台 | 回调 | — | `ack` |
 
+### 2.2 已声明但当前实现未消费/未填充的字段
+
+| 位置 | 字段 | 现状 |
+|---|---|---|
+| `Runtime` | `engineVersion` | 保留：sidecar 不消费（仅平台记录；能力面 `version` 由部署配置决定） |
+| `Runtime` | `maxTokens` / `maxCost` | 保留：sidecar 不消费，不改变执行上限 |
+| `RunRequest.agent` | `id` / `version` | 保留：sidecar 不消费 |
+| `RunView` | `leaseUntil` | 保留：当前实现不填（租约真相在平台侧） |
+| `RunView` | `usage` | 保留：当前实现不填（待引擎输出 usage 抽取） |
+| `EngineCapability` | `supportsResume` | **已实现**：由引擎配置是否含 `resume_args` 决定（`true` = 可接受 `runtime.agentSessionId` 恢复会话） |
+| `RunView` | `startedAt` | **已实现**：attempt 开始时间（RFC3339） |
+
 ### 2.1 租户归属与回调路由（**不在 sidecar 职责内**）
 
 - **sidecar 不感知租户**：控制面请求、事件信封、`Runtime` 里都没有租户字段；sidecar 无状态，

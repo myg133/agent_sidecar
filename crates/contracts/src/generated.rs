@@ -108,6 +108,7 @@ pub struct Runtime {
     /// 引擎标识（pi / codex / ...）。平台下发，sidecar 不得自行选择。
     #[serde(rename = "engine")]
     pub engine: String,
+    /// 保留字段：sidecar 当前不消费（仅作平台记录；能力面 version 由部署配置决定）。
     #[serde(
         rename = "engineVersion",
         default,
@@ -147,8 +148,10 @@ pub struct Runtime {
         skip_serializing_if = "Option::is_none"
     )]
     pub heartbeat_interval_seconds: Option<u32>,
+    /// 保留字段：sidecar 当前不消费（不改变执行上限）；需要约束时由平台/引擎配置施加。
     #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// 保留字段：sidecar 当前不消费。
     #[serde(rename = "maxCost", default, skip_serializing_if = "Option::is_none")]
     pub max_cost: Option<f64>,
     /// 平台持久化的引擎会话绑定（续跑时下发）：新 attempt 用它恢复到原引擎会话（sidecar 按引擎配置的 resume_args/环境变量注入）；首次执行不发。
@@ -789,6 +792,7 @@ pub struct RunView {
     pub session_id: Option<Id>,
     #[serde(rename = "status")]
     pub status: RunViewStatus,
+    /// 保留字段：当前实现不填（租约真相在平台侧）。
     #[serde(
         rename = "leaseUntil",
         default,
@@ -835,9 +839,10 @@ pub struct EngineCapability {
     pub available: bool,
     #[serde(rename = "version", default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// pi | codex | raw_text
+    /// pi | codex | raw_text | generic（别名 jsonl）
     #[serde(rename = "parser", default, skip_serializing_if = "Option::is_none")]
     pub parser: Option<String>,
+    /// 引擎是否配置了 resume_args（可接受 runtime.agentSessionId 恢复原会话）。
     #[serde(
         rename = "supportsResume",
         default,
