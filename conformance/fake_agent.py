@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -77,6 +78,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--dirs-probe", action="store_true", help="把 cwd 与三块目录环境变量写进最终输出")
     ap.add_argument("--probe-env", default=None, help="逗号分隔环境变量名：输出其值指纹（sha256 前 12 位）或 null")
     ap.add_argument("--probe-argv", action="store_true", help="把完整 argv 写进最终输出（验证占位符渲染）")
+    ap.add_argument("--mcp-client", action="store_true", help="作为 MCP 客户端：读 mcp-config，调用工具与 complete_step")
+    ap.add_argument("--mcp-config", default=None, help="mcp.json 路径（由 sidecar {{mcpConfig}} 渲染）")
+    ap.add_argument("--mcp-tool", default=None, help="要调用的平台工具名（经 MCP tools/call）")
+    ap.add_argument("--mcp-tool-args", default=None, help="平台工具入参 JSON 字符串")
+    ap.add_argument("--mcp-complete-output", default=None, help="complete_step 的基础输出 JSON")
     ap.add_argument("--deltas", type=int, default=3, help="增量条数")
     ap.add_argument("--split-deltas", action="store_true", help="把最终文本切成多份增量逐条输出（合并用例）")
     ap.add_argument("--text", default=None, help="最终文本（JSON 字符串）")
@@ -86,6 +92,99 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     except Exception:
         args.tool_arg_obj = {}
     return args
+
+
+
+def _mcp_client_roundtrip(args: argparse.Namespace) -> None:
+    """模拟真实引擎的 MCP 客户端：initialize → tools/list → tools/call → complete_step。"""
+    if not args.mcp_config:
+        raise RuntimeError("--mcp-client 需要 --mcp-config")
+    with open(args.mcp_config, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    entry = (cfg.get("mcpServers") or {}).get("platform") or {}
+    env = os.environ.copy()
+    env.update(entry.get("env") or {})
+    proc = subprocess.Popen(
+        [entry["command"], *list(entry.get("args") or [])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        bufsize=1,
+    )
+    counter = {"n": 0}
+
+    def call(method: str, params: dict) -> dict:
+        counter["n"] += 1
+        rid = counter["n"]
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, ensure_ascii=False)
+            + "\n"
+        )
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError(f"MCP bridge closed while waiting response to {method}")
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("id") == rid:
+                if "error" in msg:
+                    raise RuntimeError(f"MCP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+
+    def notify(method: str) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+        proc.stdin.flush()
+
+    try:
+        call("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "fake-agent", "version": "0.1"},
+        })
+        notify("notifications/initialized")
+        tools = call("tools/list", {}).get("tools") or []
+        tool_names = [t.get("name") for t in tools]
+
+        tool_text = None
+        tool_is_error = False
+        if args.mcp_tool:
+            tool_args = json.loads(args.mcp_tool_args) if args.mcp_tool_args else {}
+            res = call("tools/call", {"name": args.mcp_tool, "arguments": tool_args})
+            tool_is_error = bool(res.get("isError"))
+            content = res.get("content") or []
+            tool_text = content[0].get("text") if content else None
+
+        base_out = json.loads(args.mcp_complete_output) if args.mcp_complete_output else {"summary": "mcp done"}
+        if not isinstance(base_out, dict):
+            base_out = {"value": base_out}
+        out_payload = dict(base_out)
+        out_payload["mcpTools"] = tool_names
+        out_payload["mcpToolResult"] = tool_text
+        out_payload["mcpToolIsError"] = tool_is_error
+        call("tools/call", {"name": "complete_step", "arguments": out_payload})
+    finally:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 # ── pi 形态 ──────────────────────────────────────────────────────────────
@@ -240,6 +339,13 @@ def main(argv: list[str]) -> int:
         if args.mode == "crash":
             os._exit(3)
         return 0
+
+    if args.mcp_client:
+        try:
+            _mcp_client_roundtrip(args)
+        except Exception as exc:
+            print(f"[fake_agent] mcp client failed: {exc}", file=sys.stderr)
+            return 1
 
     sid = args.resume_from or str(uuid.uuid4())
     text = args.text or json.dumps({"summary": "已收到"}, ensure_ascii=False)

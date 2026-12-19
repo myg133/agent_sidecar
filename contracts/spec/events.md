@@ -193,6 +193,19 @@ tool:    requested → dispatched → succeeded | failed | corrected(retryable)
 回执带 `error` 时该对象含 `"error"` 而非 `"result"`。引擎读到该行后按自己的工具循环继续
 输出，最终以正常结束标志退出。不配置 `tool_bridge` 时 stdin 为 null（既有行为）。
 
+### 引擎 MCP 工具桥（`tool_bridge: "mcp"`，可选）
+
+引擎配置 `"tool_bridge": "mcp"` 时，sidecar 为每次 attempt 生成临时 MCP stdio server
+（`runs/<runId>/mcp.json` 指向 `agent-sidecar mcp-bridge`），通过 `{{mcpConfig}}` 占位符
+交给引擎（如 pi `--mcp-config {{mcpConfig}}`）加载：
+
+- 暴露本步 `step.tools`（按 ToolSpec 的 name/description/inputSchema）与保留工具
+  `complete_step`（`inputSchema = step.outputSchema`）；
+- 引擎调用平台工具 → 父 sidecar 走现有 `tool_call` 回调契约，平台回执的 `result`/`error`
+  作为 MCP 工具结果（`isError`）返回引擎；
+- 引擎调用 `complete_step` → 父 sidecar 发 `step_completed{submitted, output}` 交平台裁决；
+  回执投递失败同样 fail-closed（`PLATFORM_UNREACHABLE`）。
+
 ### 引擎三块目录（sidecar 本地布局）
 
 `--work-root` 下三块分离：`sessions/<sessionId>/`（会话，跨 run 复用）、

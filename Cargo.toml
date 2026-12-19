@@ -16,7 +16,7 @@ rust-version = "1.80"
 license = "MIT"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "io-std", "time", "signal", "sync"] }
 axum = { version = "0.7", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

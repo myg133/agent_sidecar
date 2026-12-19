@@ -203,6 +203,7 @@ class PlatformStub:
         client_error_remaining: int = 0,
         require_bearer: str | None = None,
         omit_step_action: bool = False,
+        tool_error: Any = None,
     ) -> None:
         self.messages: list[dict] = []
         self.receipts: dict[str, dict] = {}
@@ -224,6 +225,8 @@ class PlatformStub:
         self.auth_failures = 0
         # 2xx 回执但不带 stepAction（验证旧平台兼容的 Finish 语义）
         self.omit_step_action = omit_step_action
+        # 若设置，tool_call 回执返回 error 而不是 result（平台策略拒绝场景）
+        self.tool_error = tool_error
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
         self._server.stub = self  # type: ignore[attr-defined]
@@ -279,6 +282,8 @@ class PlatformStub:
     def _make_receipt(self, kind: str, callback_id: str, msg: dict) -> dict:
         base = {"protocolVersion": 2, "callbackId": callback_id}
         if kind == "tool_call":
+            if self.tool_error is not None:
+                return {**base, "error": self.tool_error}
             return {**base, "result": self.tool_result}
         if kind == "step_completed":
             if self.omit_step_action:

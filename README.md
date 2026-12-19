@@ -158,7 +158,8 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
     只记录生命周期（受理 / 取代 / 收敛 / 退出 / 回调失败），不记录事件正文、令牌与 instruction。
 - **万用引擎配置**：
   - command 参数支持占位符 `{{instruction}}`、`{{input}}`、`{{stepRunId}}`、`{{sessionId}}`、
-    `{{sessionDir}}`（会话目录路径；续跑/多轮会话引擎用），以及 platform 模式的 `{{modelId}}`/`{{baseUrl}}`；
+    `{{sessionDir}}`（会话目录路径；续跑/多轮会话引擎用）、`{{mcpConfig}}`（MCP 工具桥配置路径，
+    `tool_bridge=mcp` 时生成），以及 platform 模式的 `{{modelId}}`/`{{baseUrl}}`；
   - 或配置 `"instruction_arg": true` 将 instruction 追加为最后参数；
   - 引擎可通过环境变量 `AGENT_SIDECAR_INSTRUCTION` 等读取当前步骤上下文；
   - 默认 `stdin=null`；新增 `generic`（别名 `jsonl`）parser 面向常见 stream-json 引擎（claude/cursor/gemini 等），
@@ -171,8 +172,26 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
     环境变量 `AGENT_SIDECAR_AGENT_SESSION_ID`，让引擎恢复到原会话（首次执行不追加）；
   - 多引擎示例见 [`examples/config.multi-engine.json`](examples/config.multi-engine.json)，
     鉴权示例见 [`examples/config.auth.json`](examples/config.auth.json)。
-- **`complete_step` 注入/MCP server 侧实现**仍属于后续能力：`tool_bridge: "stdin"` 解决的是
-  「平台回执如何回到引擎」，引擎侧的 MCP 客户端/工具循环由引擎自己或外部代理提供。
+- **MCP 工具桥（`tool_bridge: "mcp"`，可选）**：为引擎注入一个临时 MCP stdio server
+  （`agent-sidecar mcp-bridge`），把本步 `step.tools` 与保留工具 `complete_step`
+  （`inputSchema = outputSchema`）以 MCP 工具暴露给引擎；pi 用 `--mcp-config {{mcpConfig}}` 加载
+  （建议同时加 `--no-builtin-tools` 避免策略外内建工具）：
+  - 引擎经 MCP 调用平台工具 → 走**现有 `tool_call` 回调契约**（不新增通道），平台回执的
+    `result`/`error` 经 MCP 工具结果（`isError`）返回引擎；
+  - 引擎经 MCP 调用 `complete_step` → sidecar 发 `step_completed{submitted, output}` 交平台裁决
+    （与普通路径同样 fail-closed）；
+  - 每次 attempt 在 `runs/<runId>/mcp.json` 生成配置，回执端点只监听 `127.0.0.1` 随机端口 +
+    随机令牌；未启用时完全走既有 `parser` / `tool_bridge: "stdin"` 路径。
+  - 真实 pi 推荐配置（平台工具 + 多轮会话 + 模型集中下发）：
+    ```json
+    {
+      "command": ["pi", "-p", "--mode", "json", "--approve", "--no-builtin-tools",
+                  "--mcp-config", "{{mcpConfig}}", "--session-dir", "{{sessionDir}}", "{{instruction}}"],
+      "parser": "pi",
+      "tool_bridge": "mcp",
+      "resume_args": ["--session-id", "{{agentSessionId}}"]
+    }
+    ```
 
 ---
 
@@ -219,9 +238,9 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `fake_agent.py` —— 假 agent，5 种模式（normal / slow / hang / crash / badjson）× 2 种真实 JSONL 形态（pi / codex）
 - `harness.py` —— 平台侧桩（兼客户端 + 回调服务端）+ 契约校验器
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
-- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）
+- `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）/ `test_mcp_bridge.py`（MCP 工具注入与 complete_step）
 
-**当前状态：Rust 84/84、Python 参考实现 84/84。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 86/86、Python 参考实现 86/86。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---

@@ -282,6 +282,10 @@ class Run:
         self.code_dir: str | None = None
         self.artifact_dir: str | None = None
         self.session_lock_fd: int | None = None
+        self.mcp_complete: dict | None = None
+        self.mcp_fatal: dict | None = None
+        self.mcp_config_path: str | None = None
+        self.mcp_token: str | None = None
         self.last_callback_id: str | None = None
         self.usage: dict | None = None
 
@@ -316,8 +320,9 @@ def _engine_model_source(cfg: dict) -> str:
 
 
 class Sidecar:
-    def __init__(self, config: dict, work_root: str | None = None) -> None:
+    def __init__(self, config: dict, work_root: str | None = None, bridge_base: str | None = None) -> None:
         self.config = config
+        self.bridge_base = bridge_base
         self.work_root = Path(work_root) if work_root else Path(tempfile.gettempdir()) / "agent-sidecar-work-py"
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.session_locks: set[str] = set()
@@ -331,6 +336,11 @@ class Sidecar:
                 raise ValueError(f"引擎 {name} model_source=platform 需要 model_env 或模型占位符")
             if cfg.get("model_source") == "engine" and has_channel:
                 raise ValueError(f"引擎 {name} model_source=engine 与 model_env/模型占位符冲突")
+            tb = cfg.get("tool_bridge")
+            if tb not in (None, "stdin", "mcp"):
+                raise ValueError(f"引擎 {name} tool_bridge 非法: {tb}（仅支持 stdin / mcp）")
+            if tb == "mcp" and not any("{{mcpConfig}}" in str(a) for a in (cfg.get("command") or [])):
+                raise ValueError(f"引擎 {name} tool_bridge=mcp 需要在 command 中配置 {{{{mcpConfig}}}} 占位符")
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
         self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
@@ -497,8 +507,8 @@ class Sidecar:
         if engine_name not in self.engines:
             return 422, err("INVALID_PAYLOAD", f"未知 engine: {engine_name}")
         tool_bridge = self.engines[engine_name].get("tool_bridge")
-        if tool_bridge not in (None, "stdin"):
-            return 422, err("INVALID_PAYLOAD", f"未知 tool_bridge: {tool_bridge}（仅支持 stdin）")
+        if tool_bridge not in (None, "stdin", "mcp"):
+            return 422, err("INVALID_PAYLOAD", f"未知 tool_bridge: {tool_bridge}（仅支持 stdin / mcp）")
         agent_session_id = runtime.get("agentSessionId")
         if agent_session_id is not None and (not isinstance(agent_session_id, str) or not agent_session_id):
             return 422, err("INVALID_PAYLOAD", "agentSessionId 不能为空")
@@ -644,6 +654,38 @@ class Sidecar:
 
             threading.Thread(target=heartbeat_loop, daemon=True).start()
 
+        if cfg.get("tool_bridge") == "mcp":
+            token = uuid.uuid4().hex + uuid.uuid4().hex
+            base = f"{self.bridge_base or 'http://127.0.0.1:0'}/internal/bridge/{run.run_id}"
+            try:
+                cfg_path = Path(run.run_dir or ".") / "mcp.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                "platform": {
+                                    "command": sys.executable,
+                                    "args": [
+                                        str(Path(__file__).resolve()),
+                                        "mcp-bridge",
+                                        "--url", base,
+                                        "--token", token,
+                                    ],
+                                    "exposure": "direct",
+                                    "timeout": 3600,
+                                }
+                            }
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                run.mcp_config_path = str(cfg_path)
+                run.mcp_token = token
+            except Exception as exc:
+                self._settle(run, "failed", err("MCP_BRIDGE_FAILED", str(exc)))
+                return
+
         while True:
             outcome = self._run_step(run, cfg, deadline, budget, started)
             kind = outcome["kind"]
@@ -680,7 +722,10 @@ class Sidecar:
         if cmd:
             rendered_cmd = [cmd[0]]
             for a in cmd[1:]:
-                s_a = str(a).replace("{{sessionDir}}", session_dir_val)
+                s_a = (
+                    str(a).replace("{{sessionDir}}", session_dir_val)
+                    .replace("{{mcpConfig}}", run.mcp_config_path or "")
+                )
                 if model_source == "platform":
                     s_a = s_a.replace("{{modelId}}", model_id_val).replace("{{baseUrl}}", base_url_val)
                 rendered_cmd.append(s_a)
@@ -712,6 +757,7 @@ class Sidecar:
                     .replace("{{modelId}}", model_id_val)
                     .replace("{{baseUrl}}", base_url_val)
                     .replace("{{sessionDir}}", session_dir_val)
+                    .replace("{{mcpConfig}}", run.mcp_config_path or "")
                 )
 
             cmd += [_render(t) for t in (cfg.get("resume_args") or [])]
@@ -750,6 +796,11 @@ class Sidecar:
                     continue
                 if run.cancel_requested:
                     break
+                if run.mcp_fatal is not None:
+                    fatal = run.mcp_fatal
+                    run.mcp_fatal = None
+                    self._kill(run)
+                    return {"kind": "fail", "error": err(fatal["code"], fatal["message"])}
                 if run.timed_out:
                     return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
                 if (
@@ -828,8 +879,22 @@ class Sidecar:
                 return {"kind": "cancelled"}
             if run.timed_out:
                 return {"kind": "fail", "error": err("TIMEOUT", "执行超出预算或截止时间")}
+            if run.mcp_fatal is not None:
+                fatal = run.mcp_fatal
+                run.mcp_fatal = None
+                return {"kind": "fail", "error": err(fatal["code"], fatal["message"])}
             if rc != 0:
                 return {"kind": "fail", "error": err("AGENT_EXIT_NONZERO", f"引擎退出码 {rc}")}
+            if run.mcp_complete is not None:
+                state = run.mcp_complete
+                run.mcp_complete = None
+                if state.get("error"):
+                    e = state["error"]
+                    return {
+                        "kind": "fail",
+                        "error": err(e.get("code", "PLATFORM_UNREACHABLE"), e.get("message", "")),
+                    }
+                return self._decide_action(run, state.get("action"))
             if not parser.finished:
                 return {"kind": "fail", "error": err("AGENT_OUTPUT_INVALID", "引擎未给出结束标志")}
             # 引擎正常结束 → 产出 step_completed，由平台裁决 next/retry/finish/fail/suspend
@@ -889,6 +954,9 @@ class Sidecar:
                 ),
             }
         action = reply.get("stepAction")
+        return self._decide_action(run, action if isinstance(action, dict) else None)
+
+    def _decide_action(self, run: Run, action: dict | None) -> dict:
         if not isinstance(action, dict):
             # 2xx 但平台没给 stepAction → 按 finish 收尾（v1/旧平台兼容语义）
             return {"kind": "finish"}
@@ -1157,6 +1225,70 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, err("NOT_FOUND", self.path))
 
+    def _handle_bridge(self, sc: Sidecar, run_id: str, op: str, body: dict) -> None:
+        run = sc.runs.get(run_id)
+        if run is None:
+            self._send(404, err("NOT_FOUND", run_id))
+            return
+        auth = self.headers.get("Authorization") or ""
+        if not run.mcp_token or auth != f"Bearer {run.mcp_token}":
+            self._send(401, err("UNAUTHORIZED", "bridge token 无效"))
+            return
+        if op == "step-info":
+            step = run.step or {}
+            tools = [
+                {
+                    "name": t.get("name", ""),
+                    "description": t.get("description", ""),
+                    "inputSchema": t.get("inputSchema", {"type": "object"}),
+                }
+                for t in (step.get("tools") or [])
+            ]
+            tools.append({
+                "name": "complete_step",
+                "description": "交付本步的结构化结果并结束步骤：参数必须符合 outputSchema。",
+                "inputSchema": step.get("outputSchema", {"type": "object"}),
+            })
+            self._send(200, {"tools": tools})
+            return
+        if op == "tool-call":
+            tool_name = body.get("toolName") or ""
+            args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            declared = [t.get("name") for t in ((run.step or {}).get("tools") or [])]
+            if declared and tool_name not in declared:
+                run.mcp_fatal = {"code": "TOOL_NOT_DECLARED", "message": f"工具未在本步声明: {tool_name}"}
+                self._send(200, {"ok": False, "error": dict(run.mcp_fatal)})
+                return
+            banned = {"runId", "attemptId", "stepRunId", "sessionId", "callbackId", "callbackUrl", "traceId"}
+            if isinstance(args, dict) and banned & set(args.keys()):
+                run.mcp_fatal = {"code": "TOOL_ARGS_FORBIDDEN", "message": "工具入参携带了执行标识或回调地址"}
+                self._send(200, {"ok": False, "error": dict(run.mcp_fatal)})
+                return
+            reply = sc._emit(run, "tool_call", {"toolName": tool_name, "args": args})
+            if reply is None:
+                run.mcp_fatal = {"code": "PLATFORM_UNREACHABLE", "message": "平台回调失败"}
+                self._send(200, {"ok": False, "error": dict(run.mcp_fatal)})
+                return
+            self._send(200, {"ok": True, "reply": reply})
+            return
+        if op == "complete-step":
+            if run.mcp_complete is not None:
+                self._send(200, {"ok": False, "error": {"code": "STEP_ALREADY_COMPLETED", "message": "complete_step 已调用"}})
+                return
+            output = body.get("output")
+            reply = sc._emit(run, "step_completed", {"status": "submitted", "output": output})
+            if reply is None:
+                msg = "step_completed 回调未拿到回执（投递失败或平台返回非 2xx）"
+                run.mcp_complete = {"error": {"code": "PLATFORM_UNREACHABLE", "message": msg}}
+                self._send(200, {"ok": False, "error": dict(run.mcp_complete["error"])})
+                return
+            action = reply.get("stepAction")
+            action = action if isinstance(action, dict) else None
+            run.mcp_complete = {"action": action}
+            self._send(200, {"ok": True, "action": (action or {}).get("action")})
+            return
+        self._send(404, err("NOT_FOUND", op))
+
     def do_PUT(self) -> None:  # noqa: N802
         sc: Sidecar = self.server.sidecar  # type: ignore[attr-defined]
         body = self._read_json()  # 先读掉请求体，避免 keep-alive 连接错位
@@ -1180,6 +1312,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._reject_unauthorized()
             return
         parts = [p for p in self.path.split("/") if p]
+        if parts[:2] == ["internal", "bridge"] and len(parts) == 4:
+            self._handle_bridge(sc, parts[2], parts[3], body)
+            return
         if parts[:2] == ["v1", "runs"] and len(parts) == 2:
             status, payload = sc.dispatch(body)
             headers = {"Retry-After": "1"} if status == 429 else None
@@ -1211,7 +1346,101 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, err("NOT_FOUND", self.path))
 
 
+def _mcp_bridge_post(base: str, token: str, path: str, payload: dict) -> dict | None:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        base + path,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except Exception:
+        return None
+
+
+def _run_mcp_bridge(argv: list[str]) -> int:
+    """MCP stdio server：把引擎的 MCP 工具调用桥回父 sidecar 的内部端点。"""
+    ap = argparse.ArgumentParser(description="agent-sidecar MCP stdio bridge")
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--token", required=True)
+    args = ap.parse_args(argv)
+    base = args.url.rstrip("/")
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        rid = req.get("id")
+        method = req.get("method") or ""
+        if method == "notifications/initialized" or (rid is None and method.startswith("notifications/")):
+            continue
+        error_obj = None
+        params = req.get("params") or {}
+        if method == "initialize":
+            result: Any = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agent-sidecar", "version": "0.1.0"},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            resp = _mcp_bridge_post(base, args.token, "/step-info", {})
+            if resp is None:
+                error_obj = {"code": -32000, "message": "bridge step-info unavailable"}
+                result = None
+            else:
+                result = {"tools": resp.get("tools") or []}
+        elif method == "tools/call":
+            name = params.get("name") or ""
+            arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            if name == "complete_step":
+                resp = _mcp_bridge_post(base, args.token, "/complete-step", {"output": arguments})
+                text = json.dumps(resp, ensure_ascii=False) if resp is not None else "complete_step bridge unavailable"
+                result = {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": resp is None or not bool(resp.get("ok")),
+                }
+            else:
+                resp = _mcp_bridge_post(base, args.token, "/tool-call", {"toolName": name, "args": arguments})
+                if resp is None:
+                    result = {"content": [{"type": "text", "text": "tool_call bridge unavailable"}], "isError": True}
+                elif resp.get("ok"):
+                    reply = resp.get("reply") or {}
+                    if "result" in reply:
+                        result = {"content": [{"type": "text", "text": json.dumps(reply["result"], ensure_ascii=False)}], "isError": False}
+                    elif "error" in reply:
+                        result = {"content": [{"type": "text", "text": json.dumps(reply["error"], ensure_ascii=False)}], "isError": True}
+                    else:
+                        result = {"content": [{"type": "text", "text": "null"}], "isError": False}
+                else:
+                    result = {"content": [{"type": "text", "text": json.dumps(resp.get("error", resp), ensure_ascii=False)}], "isError": True}
+        else:
+            error_obj = {"code": -32601, "message": f"method not found: {method}"}
+            result = None
+        if rid is not None:
+            msg = (
+                {"jsonrpc": "2.0", "id": rid, "error": error_obj}
+                if error_obj is not None
+                else {"jsonrpc": "2.0", "id": rid, "result": result}
+            )
+            sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] in (["mcp-bridge"], ["--mcp-bridge"]):
+        return _run_mcp_bridge(argv[1:])
     ap = argparse.ArgumentParser(description="最小参考 sidecar（一致性自测用）")
     ap.add_argument("--config", required=True, help="引擎与平台配置 JSON")
     ap.add_argument("--host", default="127.0.0.1", help="监听地址（容器内用 0.0.0.0）")
@@ -1222,10 +1451,10 @@ def main(argv: list[str]) -> int:
     with open(args.config, encoding="utf-8") as fh:
         config = json.load(fh)
 
-    sc = Sidecar(config, work_root=args.work_root)
     server = ThreadingHTTPServer((args.host, args.port), _Handler)
-    server.sidecar = sc  # type: ignore[attr-defined]
     host, port = server.server_address[:2]
+    sc = Sidecar(config, work_root=args.work_root, bridge_base=f"http://127.0.0.1:{port}")
+    server.sidecar = sc  # type: ignore[attr-defined]
     print(f"sidecar listening on http://{host}:{port}", flush=True)
 
     def _on_signal(signum, _frame):

@@ -11,6 +11,8 @@
 //! | `GET  /v1/capabilities` | 平台 → sidecar：能力自描述 |
 //! | `/v1/admin/*` | 运维面（不对外承诺版本） |
 
+pub mod mcp_bridge;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -199,7 +201,18 @@ fn default_parser() -> String {
 /// 引擎 argv：支持占位符 `{{instruction}}`/`{{input}}`/`{{stepRunId}}`/`{{sessionId}}`；
 /// 未使用占位符且 `instruction_arg=true` 时，将当前步骤 instruction 追加为最后一个参数。
 /// 既支持 `pi -p ... <prompt>` 这类 argv 传 prompt 的引擎，也保持旧配置（不加占位符/flag）行为不变。
-fn engine_command_args(
+struct CommandArgsCtx<'a> {
+    step: &'a StepSpec,
+    session_id: &'a str,
+    agent_session_id: Option<&'a str>,
+    model_id: Option<&'a str>,
+    base_url: Option<&'a str>,
+    session_dir: Option<&'a str>,
+    mcp_config: Option<&'a str>,
+}
+
+#[cfg(test)]
+fn test_args(
     engine_cfg: &EngineConfig,
     step: &StepSpec,
     session_id: &str,
@@ -208,6 +221,22 @@ fn engine_command_args(
     base_url: Option<&str>,
     session_dir: Option<&str>,
 ) -> Vec<String> {
+    engine_command_args(
+        engine_cfg,
+        &CommandArgsCtx {
+            step,
+            session_id,
+            agent_session_id,
+            model_id,
+            base_url,
+            session_dir,
+            mcp_config: None,
+        },
+    )
+}
+
+fn engine_command_args(engine_cfg: &EngineConfig, ctx: &CommandArgsCtx<'_>) -> Vec<String> {
+    let step = ctx.step;
     let input = step
         .input
         .as_ref()
@@ -216,7 +245,7 @@ fn engine_command_args(
     // 模型占位符只在 platform 模式渲染（engine 模式已校验不得出现占位符）；
     // 注意：刻意**不提供** `{{modelToken}}` 占位符——令牌只允许进环境变量，不进 argv。
     let (model_id, base_url) = if engine_cfg.effective_model_source() == ModelSource::Platform {
-        (model_id.unwrap_or(""), base_url.unwrap_or(""))
+        (ctx.model_id.unwrap_or(""), ctx.base_url.unwrap_or(""))
     } else {
         ("", "")
     };
@@ -224,11 +253,12 @@ fn engine_command_args(
         arg.replace("{{instruction}}", &step.instruction)
             .replace("{{input}}", &input)
             .replace("{{stepRunId}}", &step.step_run_id)
-            .replace("{{sessionId}}", session_id)
-            .replace("{{agentSessionId}}", agent_session_id.unwrap_or(""))
+            .replace("{{sessionId}}", ctx.session_id)
+            .replace("{{agentSessionId}}", ctx.agent_session_id.unwrap_or(""))
             .replace("{{modelId}}", model_id)
             .replace("{{baseUrl}}", base_url)
-            .replace("{{sessionDir}}", session_dir.unwrap_or(""))
+            .replace("{{sessionDir}}", ctx.session_dir.unwrap_or(""))
+            .replace("{{mcpConfig}}", ctx.mcp_config.unwrap_or(""))
     };
     let mut args: Vec<String> = engine_cfg
         .command
@@ -237,7 +267,7 @@ fn engine_command_args(
         .map(|arg| render(arg))
         .collect();
     // 续跑参数：只有平台下发了 agentSessionId 才追加
-    if agent_session_id.is_some() {
+    if ctx.agent_session_id.is_some() {
         for tpl in &engine_cfg.resume_args {
             args.push(render(tpl));
         }
@@ -301,6 +331,12 @@ pub struct RunHandle {
     pub session_dir: PathBuf,
     /// 持有的跨副本会话锁（settle 时先于 settled 释放）
     pub session_lock: Mutex<Option<SessionLock>>,
+    /// MCP 桥：引擎经 `complete_step` 工具交付的步骤结果（action / error）。
+    pub mcp_completion: Mutex<Option<McpCompletion>>,
+    /// MCP 桥侧记录的致命错误（工具边界违规 / 平台不可达），主循环检测后按 Fail 收束。
+    pub mcp_fatal: Mutex<Option<(String, String)>>,
+    /// 本次 attempt 生成的 MCP 配置文件路径（tool_bridge=mcp 时）。
+    pub mcp_config_path: Mutex<Option<PathBuf>>,
     /// attempt 级累计用量（跨步骤累加；来自引擎 JSONL 的 usage）。
     pub usage: Mutex<Option<Usage>>,
     /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
@@ -330,6 +366,20 @@ impl RunHandle {
             Some(trace),
         )
     }
+}
+
+/// 一次平台工具调用（普通引擎回路与 MCP 桥共用）。
+struct PlatformToolCall {
+    payload: Value,
+    reply_value: Option<Value>,
+}
+
+/// MCP 桥中 `complete_step` 的交付状态（由桥 HTTP 处理器写，run_step 退出时消费）。
+pub struct McpCompletion {
+    /// 平台的 stepAction 对象（None = 2xx 无 stepAction → Finish）
+    pub action: Option<Value>,
+    /// 回调投递失败（fail-closed）
+    pub error: Option<(String, String)>,
 }
 
 /// 一步执行完之后的走向。
@@ -487,6 +537,18 @@ impl Sidecar {
         for (name, cfg) in &config.engines {
             cfg.validate_model_source()
                 .map_err(|e| format!("引擎 {name} 模型配置非法: {e}"))?;
+            if let Some(bridge) = cfg.tool_bridge.as_deref() {
+                if !matches!(bridge, "stdin" | "mcp") {
+                    return Err(format!(
+                        "引擎 {name} tool_bridge 非法: {bridge}（仅支持 stdin / mcp）"
+                    ));
+                }
+                if bridge == "mcp" && !cfg.command.iter().any(|a| a.contains("{{mcpConfig}}")) {
+                    return Err(format!(
+                        "引擎 {name} tool_bridge=mcp 需要在 command 中配置 {{{{mcpConfig}}}} 占位符"
+                    ));
+                }
+            }
         }
         let ca_cert_pem = match &config.platform.callback_ca_cert {
             Some(path) => {
@@ -524,6 +586,64 @@ impl Sidecar {
         }
         let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
         self.send_callback(kind, &event.to_string()).await
+    }
+
+    /// 执行一次平台工具调用：工具边界校验 → tool_call 事件 → 等待平台回执。
+    /// 普通引擎工具回路与 MCP 桥共用同一语义（校验/回调/幂等一致）。
+    async fn call_platform_tool(
+        self: &Shared,
+        handle: &Arc<RunHandle>,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PlatformToolCall, Box<ProtocolError>> {
+        // 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
+        let declared: Vec<String> = handle
+            .step
+            .read()
+            .await
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        if !declared.is_empty() && !declared.contains(&tool_name.to_string()) {
+            return Err(Box::new(ProtocolError::new(
+                "TOOL_NOT_DECLARED",
+                format!("工具未在本步声明: {tool_name}"),
+            )));
+        }
+        // 工具入参不得携带执行标识或回调地址
+        const BANNED: [&str; 7] = [
+            "runId",
+            "attemptId",
+            "stepRunId",
+            "sessionId",
+            "callbackId",
+            "callbackUrl",
+            "traceId",
+        ];
+        if let Some(obj) = args.as_object() {
+            if BANNED.iter().any(|k| obj.contains_key(*k)) {
+                return Err(Box::new(ProtocolError::new(
+                    "TOOL_ARGS_FORBIDDEN",
+                    "工具入参携带了执行标识或回调地址",
+                )));
+            }
+        }
+        let mut e = handle.factory().await.event(EventKind::ToolCall);
+        e.tool_name = Some(tool_name.to_string());
+        e.args = Some(args.clone());
+        let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
+        let reply = self.emit(handle, &payload).await;
+        let Some(reply) = reply else {
+            return Err(Box::new(ProtocolError::new(
+                "PLATFORM_UNREACHABLE",
+                "平台回调失败",
+            )));
+        };
+        Ok(PlatformToolCall {
+            payload,
+            reply_value: reply.json(),
+        })
     }
 
     /// 发一条 turn 文本事件。
@@ -633,11 +753,11 @@ impl Sidecar {
             );
         }
         if let Some(bridge) = engine_cfg.tool_bridge.as_deref() {
-            if bridge != "stdin" {
+            if !matches!(bridge, "stdin" | "mcp") {
                 return err_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "INVALID_PAYLOAD",
-                    &format!("未知 tool_bridge: {bridge}（仅支持 stdin）"),
+                    &format!("未知 tool_bridge: {bridge}（仅支持 stdin / mcp）"),
                 );
             }
         }
@@ -836,6 +956,9 @@ impl Sidecar {
             dirs,
             session_dir,
             session_lock: Mutex::new(Some(session_lock)),
+            mcp_completion: Mutex::new(None),
+            mcp_fatal: Mutex::new(None),
+            mcp_config_path: Mutex::new(None),
             usage: Mutex::new(None),
             admission_released: AtomicBool::new(false),
             event_gate: Mutex::new(()),
@@ -875,6 +998,25 @@ impl Sidecar {
         let budget = handle.effective_budget_seconds;
         let deadline = handle.effective_deadline_unix;
         let started = handle.started_unix;
+
+        // MCP 工具桥（可选）：为本次 attempt 启动内部回执端点并生成引擎 MCP 配置
+        let _mcp_bridge = if engine_cfg.tool_bridge.as_deref() == Some("mcp") {
+            match self.start_mcp_bridge(&handle).await {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    self.settle(
+                        &handle,
+                        "failed",
+                        Some(ProtocolError::new("MCP_BRIDGE_FAILED", e)),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         // 续跑历史校验（session 级恢复）：平台下发了 agentSessionId，但会话目录没有匹配的
         // 历史记录（session.json）→ 上报 SESSION_HISTORY_UNAVAILABLE，由平台决定是否改用
@@ -993,15 +1135,22 @@ impl Sidecar {
         let step_snapshot = handle.step.read().await.clone();
         let mut cmd = Command::new(&engine_cfg.command[0]);
         let session_dir_str = handle.session_dir.to_string_lossy().into_owned();
-        cmd.args(engine_command_args(
-            engine_cfg,
-            &step_snapshot,
-            &handle.session_id,
-            handle.runtime.agent_session_id.as_deref(),
-            handle.runtime.model_id.as_deref(),
-            handle.runtime.base_url.as_deref(),
-            Some(&session_dir_str),
-        ));
+        let mcp_config_str = handle
+            .mcp_config_path
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let args_ctx = CommandArgsCtx {
+            step: &step_snapshot,
+            session_id: &handle.session_id,
+            agent_session_id: handle.runtime.agent_session_id.as_deref(),
+            model_id: handle.runtime.model_id.as_deref(),
+            base_url: handle.runtime.base_url.as_deref(),
+            session_dir: Some(&session_dir_str),
+            mcp_config: mcp_config_str.as_deref(),
+        };
+        cmd.args(engine_command_args(engine_cfg, &args_ctx));
         // 引擎 prompt 通过 argv 占位符/instruction_arg 或环境变量提供；默认关闭 stdin，
         // 避免像 pi -p 这类引擎等待 stdin EOF 而挂起。
         // 配了 `tool_bridge: "stdin"` 时才保持 stdin 管道，用于回注 tool_result。
@@ -1113,6 +1262,10 @@ impl Sidecar {
             if handle.cancel.load(Ordering::SeqCst) {
                 break;
             }
+            if let Some((code, message)) = handle.mcp_fatal.lock().await.take() {
+                self.kill_child(handle).await;
+                return StepOutcome::Fail(ProtocolError::new(&code, message));
+            }
             let now = time::now_unix();
             if now > deadline || now - started > budget {
                 self.kill_child(handle).await;
@@ -1219,73 +1372,39 @@ impl Sidecar {
                     .await;
             }
             for tc in tool_calls {
-                // 工具边界：只能调用**本步**声明过的工具（换了步骤，声明也跟着换）
-                let declared: Vec<String> = handle
-                    .step
-                    .read()
+                let call = match self
+                    .call_platform_tool(handle, &tc.tool_name, &tc.args)
                     .await
-                    .tools
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect();
-                if !declared.is_empty() && !declared.contains(&tc.tool_name) {
-                    self.kill_child(handle).await;
-                    return StepOutcome::Fail(ProtocolError::new(
-                        "TOOL_NOT_DECLARED",
-                        format!("工具未在本步声明: {}", tc.tool_name),
-                    ));
-                }
-                // 工具入参不得携带执行标识或回调地址
-                const BANNED: [&str; 7] = [
-                    "runId",
-                    "attemptId",
-                    "stepRunId",
-                    "sessionId",
-                    "callbackId",
-                    "callbackUrl",
-                    "traceId",
-                ];
-                if let Some(obj) = tc.args.as_object() {
-                    if BANNED.iter().any(|k| obj.contains_key(*k)) {
+                {
+                    Ok(call) => call,
+                    Err(err) => {
                         self.kill_child(handle).await;
-                        return StepOutcome::Fail(ProtocolError::new(
-                            "TOOL_ARGS_FORBIDDEN",
-                            "工具入参携带了执行标识或回调地址",
-                        ));
+                        return StepOutcome::Fail(*err);
                     }
-                }
-                let mut e = handle.factory().await.event(EventKind::ToolCall);
-                e.tool_name = Some(tc.tool_name.clone());
-                e.args = Some(tc.args.clone());
-                let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-                let reply = self.emit(handle, &payload).await;
-                let Some(reply) = reply else {
-                    self.kill_child(handle).await;
-                    return StepOutcome::Fail(ProtocolError::new(
-                        "PLATFORM_UNREACHABLE",
-                        "平台回调失败",
-                    ));
                 };
-                // 工具结果走 tool_call 的 HTTP 响应体（**平台 → sidecar 方向**），
-                // sidecar **不**再把它作为事件反向发回平台——否则同一份回执会被记两次。
-                let reply_value = reply.json();
-                // 需要回注引擎时：把 tool_result 写成一行 JSON 送入引擎 stdin
-                // （{type:"tool_result", toolName, callbackId, result|error}）。
+                // 工具结果走 tool_call 的 HTTP 响应体（平台 → sidecar 方向），
+                // 不反向发事件——否则同一份回执会被记两次。
                 if tool_bridge_stdin {
                     if let Some(stdin) = engine_stdin.as_mut() {
                         let mut out = serde_json::Map::new();
                         out.insert("type".into(), json!("tool_result"));
                         out.insert("toolName".into(), json!(tc.tool_name));
-                        if let Some(cb) = payload.get("callbackId").cloned() {
+                        if let Some(cb) = call.payload.get("callbackId").cloned() {
                             out.insert("callbackId".into(), cb);
                         }
-                        if let Some(result) =
-                            reply_value.as_ref().and_then(|v| v.get("result")).cloned()
+                        if let Some(result) = call
+                            .reply_value
+                            .as_ref()
+                            .and_then(|v| v.get("result"))
+                            .cloned()
                         {
                             out.insert("result".into(), result);
                         }
-                        if let Some(error) =
-                            reply_value.as_ref().and_then(|v| v.get("error")).cloned()
+                        if let Some(error) = call
+                            .reply_value
+                            .as_ref()
+                            .and_then(|v| v.get("error"))
+                            .cloned()
                         {
                             out.insert("error".into(), error);
                         }
@@ -1326,6 +1445,9 @@ impl Sidecar {
         if handle.cancel.load(Ordering::SeqCst) {
             return StepOutcome::Cancelled;
         }
+        if let Some((code, message)) = handle.mcp_fatal.lock().await.take() {
+            return StepOutcome::Fail(ProtocolError::new(&code, message));
+        }
         match exit_code {
             Some(code) if !code.success() => {
                 let code_num = code.code().unwrap_or(-1);
@@ -1339,6 +1461,13 @@ impl Sidecar {
                 "无法确认引擎退出状态",
             )),
             Some(_) => {
+                // MCP 工具桥：引擎已通过 complete_step 工具交付结果（step_completed 已在桥处理器发过）
+                if let Some(state) = handle.mcp_completion.lock().await.take() {
+                    if let Some((code, message)) = state.error {
+                        return StepOutcome::Fail(ProtocolError::new(&code, message));
+                    }
+                    return Self::decide_action(handle, state.action).await;
+                }
                 if !parser.finished() && !parser.finished_on_eof() {
                     return StepOutcome::Fail(ProtocolError::new(
                         "AGENT_OUTPUT_INVALID",
@@ -1391,6 +1520,11 @@ impl Sidecar {
             .json()
             .and_then(|v| v.get("stepAction").cloned())
             .filter(|v| v.is_object());
+        Self::decide_action(handle, action).await
+    }
+
+    /// 平台裁决 → 下一步走向（普通输出交付与 MCP `complete_step` 共用）。
+    async fn decide_action(handle: &Arc<RunHandle>, action: Option<Value>) -> StepOutcome {
         // 2xx 回执但平台没给 stepAction → 按 finish 收尾（v1/旧平台兼容语义）
         let Some(action) = action else {
             return StepOutcome::Finish;
@@ -1542,6 +1676,57 @@ impl Sidecar {
         self.work_root.clear_record(&handle.dirs.run_dir);
     }
 
+    /// 启动 MCP 工具桥的内部回执端点，并写出本次 attempt 的 MCP 配置文件。
+    async fn start_mcp_bridge(
+        self: &Shared,
+        handle: &Arc<RunHandle>,
+    ) -> Result<BridgeGuard, String> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| format!("绑定 MCP 桥内部端口失败: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let token = format!("{}{}", ids::run_id(), ids::run_id());
+        let state = BridgeState {
+            sidecar: self.clone(),
+            handle: handle.clone(),
+            token: token.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, bridge_router(state)).await;
+        });
+        let exe = match std::env::current_exe() {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(e) => {
+                task.abort();
+                return Err(format!("无法定位 sidecar 可执行文件: {e}"));
+            }
+        };
+        let cfg_path = handle.dirs.run_dir.join("mcp.json");
+        let cfg = json!({
+            "mcpServers": {
+                "platform": {
+                    "command": exe,
+                    "args": ["mcp-bridge"],
+                    "env": {
+                        "AGENT_SIDECAR_BRIDGE_URL": format!("http://{addr}"),
+                        "AGENT_SIDECAR_BRIDGE_TOKEN": token
+                    },
+                    "exposure": "direct",
+                    "timeout": 3600
+                }
+            }
+        });
+        if let Err(e) = std::fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&cfg).unwrap_or_default(),
+        ) {
+            task.abort();
+            return Err(format!("写 mcp.json 失败: {e}"));
+        }
+        *handle.mcp_config_path.lock().await = Some(cfg_path);
+        Ok(BridgeGuard { task })
+    }
+
     /// 退出时杀光所有 run（不变式：先于 HTTP 关闭）。
     ///
     /// 对被中止的活跃 run **并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），
@@ -1586,6 +1771,166 @@ impl Sidecar {
             info!(killed, "shutdown: killed active runs");
         }
         killed
+    }
+}
+
+// ── MCP 桥（tool_bridge=mcp）内部端点 ──────────────────────────────────
+
+struct BridgeGuard {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct BridgeState {
+    sidecar: Shared,
+    handle: Arc<RunHandle>,
+    token: String,
+}
+
+fn bridge_router(state: BridgeState) -> Router {
+    Router::new()
+        .route("/step-info", post(bridge_step_info))
+        .route("/tool-call", post(bridge_tool_call))
+        .route("/complete-step", post(bridge_complete_step))
+        .with_state(state)
+}
+
+fn bridge_authorized(state: &BridgeState, headers: &HeaderMap) -> bool {
+    match bearer_token(headers) {
+        Some(t) => constant_time_eq(t.as_bytes(), state.token.as_bytes()),
+        None => false,
+    }
+}
+
+async fn bridge_step_info(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if !bridge_authorized(&state, &headers) {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "bridge token 无效",
+        );
+    }
+    let step = state.handle.step.read().await.clone();
+    let mut tools: Vec<Value> = step
+        .tools
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": t.input_schema,
+            })
+        })
+        .collect();
+    tools.push(json!({
+        "name": "complete_step",
+        "description": "交付本步的结构化结果并结束步骤：参数必须符合 outputSchema。",
+        "inputSchema": step.output_schema,
+    }));
+    ok_json(json!({ "tools": tools }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeToolCallReq {
+    #[serde(rename = "toolName")]
+    tool_name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+async fn bridge_tool_call(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(body): Json<BridgeToolCallReq>,
+) -> Response {
+    if !bridge_authorized(&state, &headers) {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "bridge token 无效",
+        );
+    }
+    let args = if body.args.is_null() {
+        json!({})
+    } else {
+        body.args
+    };
+    match state
+        .sidecar
+        .call_platform_tool(&state.handle, &body.tool_name, &args)
+        .await
+    {
+        Ok(call) => ok_json(json!({ "ok": true, "reply": call.reply_value })),
+        Err(err) => {
+            *state.handle.mcp_fatal.lock().await = Some((err.code.clone(), err.message.clone()));
+            ok_json(json!({
+                "ok": false,
+                "error": { "code": err.code, "message": err.message }
+            }))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeCompleteReq {
+    #[serde(default)]
+    output: Value,
+}
+
+async fn bridge_complete_step(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Json(body): Json<BridgeCompleteReq>,
+) -> Response {
+    if !bridge_authorized(&state, &headers) {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "bridge token 无效",
+        );
+    }
+    let handle = &state.handle;
+    let mut slot = handle.mcp_completion.lock().await;
+    if slot.is_some() {
+        return ok_json(json!({
+            "ok": false,
+            "error": { "code": "STEP_ALREADY_COMPLETED", "message": "complete_step 已调用" }
+        }));
+    }
+    let mut e = handle.factory().await.event(EventKind::StepCompleted);
+    e.status = Some(CallbackEventStatus::Submitted);
+    e.output = Some(body.output);
+    let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
+    match state.sidecar.emit(handle, &payload).await {
+        None => {
+            let msg = "step_completed 回调未拿到回执（投递失败或平台返回非 2xx）".to_string();
+            *slot = Some(McpCompletion {
+                action: None,
+                error: Some(("PLATFORM_UNREACHABLE".to_string(), msg.clone())),
+            });
+            ok_json(json!({
+                "ok": false,
+                "error": { "code": "PLATFORM_UNREACHABLE", "message": msg }
+            }))
+        }
+        Some(reply) => {
+            let action = reply
+                .json()
+                .and_then(|v| v.get("stepAction").cloned())
+                .filter(|v| v.is_object());
+            let action_name = action.as_ref().and_then(|a| a.get("action")).cloned();
+            *slot = Some(McpCompletion {
+                action,
+                error: None,
+            });
+            ok_json(json!({ "ok": true, "action": action_name }))
+        }
     }
 }
 
@@ -2157,7 +2502,7 @@ mod instruction_arg_tests {
             ],
             false,
         );
-        let args = engine_command_args(&cfg, &step(), "sess-1", None, None, None, None);
+        let args = test_args(&cfg, &step(), "sess-1", None, None, None, None);
         assert_eq!(args[0], "-p");
         assert_eq!(args[1], "fix bug");
         assert_eq!(args[4], "sr1");
@@ -2166,7 +2511,7 @@ mod instruction_arg_tests {
     #[test]
     fn instruction_arg_appends_and_legacy_does_not_inject() {
         let step = step();
-        let with_arg = engine_command_args(
+        let with_arg = test_args(
             &engine(&["codex", "exec", "--json"], true),
             &step,
             "s",
@@ -2176,7 +2521,7 @@ mod instruction_arg_tests {
             None,
         );
         assert_eq!(with_arg.last().map(String::as_str), Some("fix bug"));
-        let legacy = engine_command_args(
+        let legacy = test_args(
             &engine(&["fake_agent"], false),
             &step,
             "s",
@@ -2192,7 +2537,7 @@ mod instruction_arg_tests {
     fn instruction_arg_does_not_duplicate_placeholder() {
         // 同时配占位符与 instruction_arg=true：占位符已传过 instruction，不得再追加一次
         let cfg = engine(&["pi", "-p", "{{instruction}}"], true);
-        let args = engine_command_args(&cfg, &step(), "s", None, None, None, None);
+        let args = test_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(args, vec!["-p".to_string(), "fix bug".to_string()]);
     }
 
@@ -2200,13 +2545,13 @@ mod instruction_arg_tests {
     fn resume_args_appended_only_with_agent_session_id() {
         let mut cfg = engine(&["pi", "--print"], false);
         cfg.resume_args = vec!["--session-id".into(), "{{agentSessionId}}".into()];
-        let first = engine_command_args(&cfg, &step(), "s", None, None, None, None);
+        let first = test_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(
             first,
             vec!["--print".to_string()],
             "首次执行不得追加 resume_args"
         );
-        let resumed = engine_command_args(&cfg, &step(), "s", Some("as-1"), None, None, None);
+        let resumed = test_args(&cfg, &step(), "s", Some("as-1"), None, None, None);
         assert_eq!(
             resumed,
             vec![
@@ -2256,7 +2601,7 @@ mod instruction_arg_tests {
             &["cli", "--model", "{{modelId}}", "--base-url", "{{baseUrl}}"],
             false,
         );
-        let args = engine_command_args(
+        let args = test_args(
             &cfg,
             &step(),
             "s",
@@ -2268,7 +2613,7 @@ mod instruction_arg_tests {
         assert_eq!(args[1], "gpt-x");
         assert_eq!(args[3], "https://gw.example/v1");
         // 平台字段缺失 → 渲染为空串（不残留占位符字面量）
-        let empty = engine_command_args(&cfg, &step(), "s", None, None, None, None);
+        let empty = test_args(&cfg, &step(), "s", None, None, None, None);
         assert_eq!(empty[1], "");
         assert_eq!(empty[3], "");
     }
@@ -2285,7 +2630,7 @@ mod instruction_arg_tests {
             ],
             false,
         );
-        let args = engine_command_args(
+        let args = test_args(
             &cfg,
             &step(),
             "ses-1",
