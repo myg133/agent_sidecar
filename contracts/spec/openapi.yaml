@@ -147,6 +147,9 @@ paths:
 
         心跳间隔必须小于租期（建议租期 20s / 心跳 5s）。`command=stop` 表示平台已失效该 attempt，sidecar 立即中止本地执行并回报 `settled{cancelled}`。
 
+        **平台下发 stop**：请求体可为 `{"command":"stop"}`——sidecar 立即取消该 run（收敛 `settled{cancelled}`）并回执 `command=stop`；
+        省略或 `continue` 仅续租。SSE 交付模式下这是平台下发 stop 的通道（无回调响应体）。
+
         **租约过期的语义不是「判死」，而是「失业务写权」**：过期执行立即失去业务写权；租约过期只隔离数据库写入，**不能证明旧引擎进程已释放会话文件**（跨副本互斥另由会话锁兜底）。
       parameters:
         - $ref: '#/components/parameters/RunId'
@@ -192,6 +195,107 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StaleAttempt' }
+
+  /v1/runs/{runId}/events:
+    get:
+      tags: [callback]
+      operationId: streamEvents
+      summary: 拉取事件流（仅 platform.delivery=sse）
+      description: |
+        仅当 sidecar 配置 `platform.delivery: "sse"` 时提供（否则 404）：sidecar 不向平台 POST 回调，
+        事件按单调 `seq` 存入 run 事件流。返回 `seq > after` 的条目（信封与回调模式一致，含 `callbackId`）；
+        支持 `after` 游标与 `Last-Event-ID` 断线续传；`wait` 为长轮询毫秒（默认 30000，封顶 60000）。
+        无新事件时等待直到有新事件、run 已 settle 或超时。
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - name: after
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 4294967295 }
+        - name: wait
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 60000 }
+      responses:
+        '200':
+          description: 事件批（seq 单调递增）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [protocolVersion, runId, items, nextSeq, settled]
+                properties:
+                  protocolVersion: { type: integer }
+                  runId: { $ref: './envelope.schema.json#/$defs/Id' }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, event]
+                      properties:
+                        seq: { type: integer, minimum: 0, maximum: 4294967295 }
+                        event: { type: object }
+                  nextSeq: { type: integer, minimum: 0, maximum: 4294967295 }
+                  settled: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/runs/{runId}/tool-result:
+    post:
+      tags: [control]
+      operationId: postToolResult
+      summary: 交付 tool_call 回执（仅 platform.delivery=sse）
+      description: |
+        平台从事件流读到 `tool_call` 后按 `callbackId` 回执 `tool_result`：同 `callbackId` 同体重放原 ack，
+        异体返回 409 `IDEMPOTENCY_CONFLICT`。未启用 SSE 模式时返回 404。
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './events.schema.json#/$defs/ToolResultEvent' }
+      responses:
+        '200':
+          description: 已解析并唤醒等待者（ack）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallbackReceipt' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+
+  /v1/runs/{runId}/step-action:
+    post:
+      tags: [control]
+      operationId: postStepAction
+      summary: 交付 step_completed 裁决（仅 platform.delivery=sse）
+      description: |
+        平台从事件流读到 `step_completed` 后回执裁决。请求体可为 `CallbackReceipt` 形态
+        （含 `callbackId` + `stepAction`），或 `StepAction` 直接形态（解析唯一等待中的
+        `step_completed`）。含 `callbackId` 时按它幂等（同体重放原 ack / 异体 409）；
+        未启用 SSE 模式时返回 404。
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/CallbackReceipt'
+                - $ref: './step.schema.json#/$defs/StepAction'
+      responses:
+        '200':
+          description: 已解析并唤醒等待者（ack）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallbackReceipt' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
 
   /v1/capabilities:
     get:

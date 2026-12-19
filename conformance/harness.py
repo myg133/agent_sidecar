@@ -376,6 +376,26 @@ class ContractClient:
     def metrics(self) -> httpx.Response:
         return self._client.get("/metrics")
 
+    def events(
+        self,
+        run_id: str,
+        after: int | None = 0,
+        wait_ms: int = 0,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        params: dict[str, Any] = {}
+        if after is not None:
+            params["after"] = after
+        if wait_ms:
+            params["wait"] = wait_ms
+        return self._client.get(f"/v1/runs/{run_id}/events", params=params, headers=headers)
+
+    def tool_result(self, run_id: str, body: dict) -> httpx.Response:
+        return self._client.post(f"/v1/runs/{run_id}/tool-result", json=body)
+
+    def step_action(self, run_id: str, body: dict) -> httpx.Response:
+        return self._client.post(f"/v1/runs/{run_id}/step-action", json=body)
+
     def set_limits(self, **limits: int) -> httpx.Response:
         return self._client.put("/v1/admin/limits", json=limits)
 

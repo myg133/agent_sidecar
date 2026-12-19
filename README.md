@@ -129,6 +129,14 @@ pi 与 codex 认的名字不一样。**厂商 key 不下发**：平台只给短�
   （4 次；429/5xx 若带 `Retry-After` 则按它退避，封顶 5s）；其余 4xx 立即判投递失败，不重试也不伪装成回执。
   `step_completed` 回调拿不到回执（投递失败/非 2xx）时 **fail-closed**：收尾为
   `failed{PLATFORM_UNREACHABLE}`，绝不按 `finish` 谎报完成（2xx 但无 `stepAction` 仍保留旧平台 `finish` 兼容语义）。
+- **事件交付模式**（默认 `callback`，可选 `sse`）：
+  - `platform.delivery: "callback"`（默认）：需 `platform.callback_url`，sidecar 回调平台（既有行为）；
+  - `platform.delivery: "sse"`（无回调地址）：不向平台 POST 回调；事件按 `seq` 存入 run 事件流，
+    平台长轮询 `GET /v1/runs/{runId}/events?after=<seq>`（支持 `Last-Event-ID` 断线续传 / `wait` 毫秒），
+    `tool_call` / `step_completed` 分别经 `POST /v1/runs/{runId}/tool-result` 与
+    `POST /v1/runs/{runId}/step-action` 按 `callbackId` 幂等回执；心跳 stop 由
+    `POST /v1/runs/{runId}/heartbeat` body `{"command":"stop"}` 下发。
+    两种模式信封、幂等与终态语义一致；未启用 SSE 模式时相关端点为 404。
 - **目录布局**（`--work-root <dir>`，三块分离）：
   ```
   <work_root>/
@@ -240,7 +248,7 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 - `test_contract_strictness.py` —— **负例**：证明校验器真会拒绝坏消息
 - `test_acceptance.py` / `test_streaming.py` / `test_lifecycle.py` / `test_multistep.py` / `test_concurrency.py`（并发多 run、幂等竞态、限额 429、同 runId 重派取代）/ `test_resume.py`（引擎会话恢复）/ `test_mcp_bridge.py`（MCP 工具注入与 complete_step）
 
-**当前状态：Rust 86/86、Python 参考实现 86/86。CI 两者都跑**（矩阵 `[rust, python]`）——
+**当前状态：Rust 89/89、Python 参考实现 89/89。CI 两者都跑**（矩阵 `[rust, python]`）——
 「两实现互为平替」是机器验证的结论，不是口头承诺。
 
 ---
@@ -254,7 +262,6 @@ Rust 工具链版本在 CI 里钉死为 **1.96.0**：rustfmt 版本漂移会让 
 | 断点续跑 | **平台侧为主 + sidecar 能力已备**：平台按已接收 revision 组好下一步/输入后重派新 attempt；sidecar 支持 `runtime.agentSessionId` + `resume_args` 恢复引擎会话、按共享 `sessions/<sessionId>/session.json` 校验历史（缺失则 `SESSION_HISTORY_UNAVAILABLE`）。revision 状态与日志在平台侧，sidecar 不持 revision |
 | 跨副本会话锁 | **已实现**——共享 `work_root` 上的 OS 文件锁（`.session_locks/`），冲突 409 `STALE_SESSION`；`STALE_SESSION` 语义见契约 |
 | 优雅退出 | SIGTERM / Ctrl+C 先杀光所有 run，并**并发 best-effort 补发 `settled{cancelled}`**（每 run 封顶 2s），平台不必干等租约过期 |
-| 无回调交付模式（SSE/长轮询） | 未实现——当前仅回调模式（`platform.callback_url`），平台需提供回调端点 |
 | 多租户 / 回调路由 | **不在 sidecar 职责内**——sidecar 不感知租户，回调统一发往配置的单一 `platform.callback_url`，事件只带 `runId` / `attemptId` / `sessionId` / `traceId` 等执行标识；归属与分发由平台 / 调用方按 `runId` 处理（见契约 `spec/events.md` §2.1 与 `openapi.yaml`） |
 | agent 会话目录 | `sessions/<sessionId>/`，需指向共享 **POSIX** 存储（JuiceFS 可；直接挂 MinIO 不行——对象语义，追加写与文件锁不可靠） |
 | 并发配额 | `concurrencyTotal` / `concurrencyPerEngine` / `timeoutSeconds` 已参与调度（429 + `Retry-After`、attempt 超时上限） |

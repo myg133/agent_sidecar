@@ -41,10 +41,23 @@ use tracing::{info, warn};
 
 // ── 配置 ────────────────────────────────────────────────────────────────
 
+/// 事件交付模式：`callback`（默认，平台提供 callback_url）或 `sse`（无回调地址：
+/// 事件存 run 事件流，平台经 GET /v1/runs/{runId}/events 拉取，经 tool-result / step-action
+/// 端点回执）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryMode {
+    #[default]
+    Callback,
+    Sse,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlatformConfig {
-    #[serde(rename = "callback_url")]
+    #[serde(rename = "callback_url", default)]
     pub callback_url: String,
+    #[serde(rename = "delivery", default)]
+    pub delivery: DeliveryMode,
     /// 出站回调凭据（可选）：配置后每个回调带 `Authorization: Bearer <token>`。
     #[serde(rename = "callback_token", default)]
     pub callback_token: Option<String>,
@@ -337,6 +350,13 @@ pub struct RunHandle {
     pub mcp_fatal: Mutex<Option<(String, String)>>,
     /// 本次 attempt 生成的 MCP 配置文件路径（tool_bridge=mcp 时）。
     pub mcp_config_path: Mutex<Option<PathBuf>>,
+    /// SSE 交付模式：事件流 + 长轮询唤醒。
+    pub event_log: Mutex<EventLog>,
+    pub event_notify: tokio::sync::Notify,
+    /// SSE 交付模式：等待平台回执的 callbackId → (种类, oneshot sender)
+    pub pending_receipts: Mutex<PendingReceipts>,
+    /// SSE 交付模式：已解析回执的幂等缓存（callbackId → (请求指纹, ack 响应)）
+    pub receipt_results: Mutex<ReceiptResults>,
     /// attempt 级累计用量（跨步骤累加；来自引擎 JSONL 的 usage）。
     pub usage: Mutex<Option<Usage>>,
     /// 准入名额是否已释放（防止 cancel/settle/异常路径重复扣减）。
@@ -367,6 +387,23 @@ impl RunHandle {
         )
     }
 }
+
+/// SSE 交付模式：run 事件流（seq 从 1 递增；settle 后有限期保留，受 handle 历史上限约束）。
+#[derive(Debug, Default)]
+pub struct EventLog {
+    pub items: VecDeque<(u64, Value)>,
+    pub next_seq: u64,
+    pub settled_seen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Tool,
+    Step,
+}
+
+type PendingReceipts = HashMap<String, (PendingKind, tokio::sync::oneshot::Sender<Option<Value>>)>;
+type ReceiptResults = HashMap<String, (String, Value)>;
 
 /// 一次平台工具调用（普通引擎回路与 MCP 桥共用）。
 struct PlatformToolCall {
@@ -400,7 +437,8 @@ enum StepOutcome {
 
 pub struct Sidecar {
     pub config: Config,
-    pub client: PlatformClient,
+    pub delivery: DeliveryMode,
+    pub client: Option<PlatformClient>,
     pub runs: RwLock<HashMap<String, Arc<RunHandle>>>,
     /// attemptId → (受理回执, 请求体指纹)：受理幂等
     pub accepted: Mutex<HashMap<String, (AcceptReceipt, String)>>,
@@ -530,6 +568,31 @@ fn stderr_suffix(tail: &Arc<std::sync::Mutex<String>>) -> String {
     format!(" [stderr] {s}")
 }
 
+/// 追加一条事件到 run 事件流（seq 单调递增；上限 4096 条，超出丢最旧）。
+async fn append_sse_event(handle: &Arc<RunHandle>, event: &Value) {
+    let mut log = handle.event_log.lock().await;
+    log.next_seq += 1;
+    let seq = log.next_seq;
+    if event.get("kind").and_then(Value::as_str) == Some("settled") {
+        log.settled_seen = true;
+    }
+    log.items.push_back((seq, event.clone()));
+    while log.items.len() > 4096 {
+        log.items.pop_front();
+    }
+}
+
+/// SSE 等待平台回执的上限：attempt 的截止/预算剩余（至少 1s）。
+fn sse_wait_duration(handle: &RunHandle) -> Duration {
+    let now = time::now_unix();
+    let deadline = handle.effective_deadline_unix.min(
+        handle
+            .started_unix
+            .saturating_add(handle.effective_budget_seconds),
+    );
+    Duration::from_secs((deadline - now).max(1) as u64)
+}
+
 impl Sidecar {
     pub fn new(options: &SidecarOptions) -> Result<Self, String> {
         let raw = std::fs::read_to_string(&options.config_path).map_err(|e| e.to_string())?;
@@ -550,18 +613,29 @@ impl Sidecar {
                 }
             }
         }
-        let ca_cert_pem = match &config.platform.callback_ca_cert {
-            Some(path) => {
-                Some(std::fs::read(path).map_err(|e| format!("读取 callback_ca_cert 失败: {e}"))?)
+        let delivery = config.platform.delivery;
+        let client = if delivery == DeliveryMode::Callback {
+            if config.platform.callback_url.is_empty() {
+                return Err("delivery=callback 需要配置 platform.callback_url".to_string());
             }
-            None => None,
+            let ca_cert_pem = match &config.platform.callback_ca_cert {
+                Some(path) => Some(
+                    std::fs::read(path).map_err(|e| format!("读取 callback_ca_cert 失败: {e}"))?,
+                ),
+                None => None,
+            };
+            Some(
+                PlatformClient::new(&config.platform.callback_url)?
+                    .with_bearer_token(config.platform.callback_token.clone())
+                    .with_ca_cert(ca_cert_pem),
+            )
+        } else {
+            None
         };
-        let client = PlatformClient::new(&config.platform.callback_url)?
-            .with_bearer_token(config.platform.callback_token.clone())
-            .with_ca_cert(ca_cert_pem);
         let work_root = WorkRoot::new(&options.work_root).map_err(|e| e.to_string())?;
         Ok(Self {
             config,
+            delivery,
             client,
             runs: RwLock::new(HashMap::new()),
             accepted: Mutex::new(HashMap::new()),
@@ -580,12 +654,65 @@ impl Sidecar {
     /// （取消路径在另一个任务里立刻 settle，而 drive 任务可能正卡在一条 `turn` 的发送上——
     /// 没有闸门时平台会先收到 `settled` 再收到 `step_completed`。）
     async fn emit(&self, handle: &Arc<RunHandle>, event: &Value) -> Option<HttpResponse> {
-        let _gate = handle.event_gate.lock().await;
-        if handle.settled_emitted.load(Ordering::SeqCst) {
-            return None;
+        if self.delivery == DeliveryMode::Sse {
+            let kind = event
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("event")
+                .to_string();
+            let cb = event
+                .get("callbackId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let need_wait = matches!(kind.as_str(), "tool_call" | "step_completed");
+            let mut rx = None;
+            {
+                let _gate = handle.event_gate.lock().await;
+                if handle.settled_emitted.load(Ordering::SeqCst) {
+                    return None;
+                }
+                if need_wait {
+                    if let Some(cid) = cb {
+                        let (tx, r) = tokio::sync::oneshot::channel();
+                        let pk = if kind == "tool_call" {
+                            PendingKind::Tool
+                        } else {
+                            PendingKind::Step
+                        };
+                        handle.pending_receipts.lock().await.insert(cid, (pk, tx));
+                        rx = Some(r);
+                    }
+                }
+                append_sse_event(handle, event).await;
+            }
+            handle.event_notify.notify_waiters();
+            self.metrics
+                .callbacks_delivered
+                .fetch_add(1, Ordering::Relaxed);
+            let Some(rx) = rx else {
+                return Some(HttpResponse {
+                    status: 200,
+                    body: "{}".to_string(),
+                    headers: Vec::new(),
+                });
+            };
+            // 等平台回执（不持事件闸门，避免阻塞取消/收尾）；收尾会唤醒并返回 None
+            match tokio::time::timeout(sse_wait_duration(handle), rx).await {
+                Ok(Ok(Some(receipt))) => Some(HttpResponse {
+                    status: 200,
+                    body: receipt.to_string(),
+                    headers: Vec::new(),
+                }),
+                _ => None,
+            }
+        } else {
+            let _gate = handle.event_gate.lock().await;
+            if handle.settled_emitted.load(Ordering::SeqCst) {
+                return None;
+            }
+            let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
+            self.send_callback(kind, &event.to_string()).await
         }
-        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
-        self.send_callback(kind, &event.to_string()).await
     }
 
     /// 执行一次平台工具调用：工具边界校验 → tool_call 事件 → 等待平台回执。
@@ -674,7 +801,10 @@ impl Sidecar {
 
     /// 统一回调出口：计数 + 失败可观测（不记录事件正文，避免泄漏模型输出）。
     async fn send_callback(&self, kind: &str, body: &str) -> Option<HttpResponse> {
-        let resp = self.client.post(body).await;
+        let resp = match &self.client {
+            Some(client) => client.post(body).await,
+            None => None,
+        };
         if resp.is_some() {
             self.metrics
                 .callbacks_delivered
@@ -959,6 +1089,10 @@ impl Sidecar {
             mcp_completion: Mutex::new(None),
             mcp_fatal: Mutex::new(None),
             mcp_config_path: Mutex::new(None),
+            event_log: Mutex::new(EventLog::default()),
+            event_notify: tokio::sync::Notify::new(),
+            pending_receipts: Mutex::new(HashMap::new()),
+            receipt_results: Mutex::new(HashMap::new()),
             usage: Mutex::new(None),
             admission_released: AtomicBool::new(false),
             event_gate: Mutex::new(()),
@@ -1636,7 +1770,21 @@ impl Sidecar {
         e.error = error;
         e.usage = usage;
         let payload = serde_json::to_value(&e).unwrap_or(Value::Null);
-        if !handle.settled_emitted.swap(true, Ordering::SeqCst) {
+        if self.delivery == DeliveryMode::Sse {
+            if !handle.settled_emitted.swap(true, Ordering::SeqCst) {
+                append_sse_event(handle, &payload).await;
+                self.metrics
+                    .callbacks_delivered
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // 唤醒并清空等待回执的 waiter（None → 收尾/失败）
+            let mut pending = handle.pending_receipts.lock().await;
+            for (_, (_, tx)) in pending.drain() {
+                let _ = tx.send(None);
+            }
+            drop(pending);
+            handle.event_notify.notify_waiters();
+        } else if !handle.settled_emitted.swap(true, Ordering::SeqCst) {
             self.send_callback("settled", &payload.to_string()).await;
         }
         info!(
@@ -1989,7 +2137,11 @@ async fn get_run(
     ok_json(view)
 }
 
-async fn post_heartbeat(State(sc): State<Shared>, AxumPath(run_id): AxumPath<String>) -> Response {
+async fn post_heartbeat(
+    State(sc): State<Shared>,
+    AxumPath(run_id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
     let handle = { sc.runs.read().await.get(&run_id).cloned() };
     let Some(handle) = handle else {
         return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
@@ -1999,6 +2151,23 @@ async fn post_heartbeat(State(sc): State<Shared>, AxumPath(run_id): AxumPath<Str
     }
     let lease = handle.runtime.heartbeat_interval_seconds.unwrap_or(5) * 4;
     let until = time::format_rfc3339(time::now_unix() + lease as i64);
+    // 平台→sidecar 的 stop 通道（SSE 模式无回调响应体，心跳/取消均可下发 stop）
+    let stop = body
+        .as_ref()
+        .and_then(|b| b.0.get("command"))
+        .and_then(Value::as_str)
+        == Some("stop");
+    if stop {
+        handle.cancel.store(true, Ordering::SeqCst);
+        sc.kill_child(&handle).await;
+        let usage = handle.usage.lock().await.clone();
+        sc.settle(&handle, "cancelled", None, usage).await;
+        return ok_json(HeartbeatReceipt {
+            protocol_version: PROTOCOL_VERSION,
+            command: HeartbeatReceiptCommand::Stop,
+            lease_until: Some(until),
+        });
+    }
     ok_json(HeartbeatReceipt {
         protocol_version: PROTOCOL_VERSION,
         command: HeartbeatReceiptCommand::Continue,
@@ -2208,6 +2377,265 @@ async fn auth_middleware(State(sc): State<Shared>, request: Request, next: Next)
     }
 }
 
+// ── SSE 交付模式：事件流与回执端点 ──────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+async fn get_run_events(
+    State(sc): State<Shared>,
+    AxumPath(run_id): AxumPath<String>,
+    Query(q): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if sc.delivery != DeliveryMode::Sse {
+        return err_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "仅 platform.delivery=sse 提供事件流",
+        );
+    }
+    let handle = { sc.runs.read().await.get(&run_id).cloned() };
+    let Some(handle) = handle else {
+        return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
+    };
+    let header_after = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let after = q.after.or(header_after).unwrap_or(0);
+    let wait_ms = q.wait.unwrap_or(30_000).min(60_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let notify = handle.event_notify.notified();
+        tokio::pin!(notify);
+        notify.as_mut().enable();
+        {
+            let log = handle.event_log.lock().await;
+            let items: Vec<Value> = log
+                .items
+                .iter()
+                .filter(|(seq, _)| *seq > after)
+                .map(|(seq, ev)| json!({"seq": seq, "event": ev}))
+                .collect();
+            if !items.is_empty() || log.settled_seen {
+                let last = items
+                    .last()
+                    .and_then(|v| v.get("seq"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(after);
+                return ok_json(json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "runId": handle.run_id,
+                    "items": items,
+                    "nextSeq": last,
+                    "settled": log.settled_seen,
+                }));
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = tokio::time::timeout(deadline - now, notify).await;
+    }
+    ok_json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "runId": handle.run_id,
+        "items": [],
+        "nextSeq": after,
+        "settled": false,
+    }))
+}
+
+/// 解析一条 SSE 回执：按 callbackId 幂等（同体重放原 ack / 异体 409），并唤醒等待者。
+async fn resolve_sse_receipt(
+    handle: &Arc<RunHandle>,
+    callback_id: &str,
+    expected: PendingKind,
+    body_fp: String,
+    receipt: Value,
+) -> Result<Value, Response> {
+    {
+        let results = handle.receipt_results.lock().await;
+        if let Some((prev_fp, prev_ack)) = results.get(callback_id) {
+            if *prev_fp == body_fp {
+                return Ok(prev_ack.clone());
+            }
+            return Err(err_response(
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_CONFLICT",
+                "同一 callbackId 收到不同回执请求体",
+            ));
+        }
+    }
+    let entry = {
+        let mut pending = handle.pending_receipts.lock().await;
+        match pending.get(callback_id) {
+            Some((k, _)) if *k == expected => pending.remove(callback_id),
+            Some(_) => {
+                return Err(err_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "INVALID_PAYLOAD",
+                    "callbackId 对应的等待类型不匹配",
+                ))
+            }
+            None => {
+                return Err(err_response(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "没有等待该 callbackId 回执的调用",
+                ))
+            }
+        }
+    };
+    let ack =
+        json!({ "protocolVersion": PROTOCOL_VERSION, "callbackId": callback_id, "ack": true });
+    {
+        let mut results = handle.receipt_results.lock().await;
+        results.insert(callback_id.to_string(), (body_fp, ack.clone()));
+        while results.len() > 512 {
+            if let Some(k) = results.keys().next().cloned() {
+                results.remove(&k);
+            }
+        }
+    }
+    if let Some((_, tx)) = entry {
+        let _ = tx.send(Some(receipt));
+    }
+    Ok(ack)
+}
+
+async fn post_tool_result(
+    State(sc): State<Shared>,
+    AxumPath(run_id): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if sc.delivery != DeliveryMode::Sse {
+        return err_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "仅 platform.delivery=sse 支持事件流回执",
+        );
+    }
+    let Ok(Json(value)) = body else {
+        return err_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_PAYLOAD",
+            "请求体不是合法 JSON",
+        );
+    };
+    let handle = { sc.runs.read().await.get(&run_id).cloned() };
+    let Some(handle) = handle else {
+        return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
+    };
+    let Some(cb) = value.get("callbackId").and_then(Value::as_str) else {
+        return err_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_PAYLOAD",
+            "缺少 callbackId",
+        );
+    };
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("protocolVersion".into(), json!(PROTOCOL_VERSION));
+    receipt.insert("callbackId".into(), json!(cb));
+    if let Some(r) = value.get("result") {
+        receipt.insert("result".into(), r.clone());
+    }
+    if let Some(e) = value.get("error") {
+        receipt.insert("error".into(), e.clone());
+    }
+    let fp = value.to_string();
+    match resolve_sse_receipt(&handle, cb, PendingKind::Tool, fp, Value::Object(receipt)).await {
+        Ok(ack) => ok_json(ack),
+        Err(resp) => resp,
+    }
+}
+
+async fn post_step_action(
+    State(sc): State<Shared>,
+    AxumPath(run_id): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if sc.delivery != DeliveryMode::Sse {
+        return err_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "仅 platform.delivery=sse 支持事件流回执",
+        );
+    }
+    let Ok(Json(value)) = body else {
+        return err_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_PAYLOAD",
+            "请求体不是合法 JSON",
+        );
+    };
+    let handle = { sc.runs.read().await.get(&run_id).cloned() };
+    let Some(handle) = handle else {
+        return err_response(StatusCode::NOT_FOUND, "NOT_FOUND", &run_id);
+    };
+    let fp = value.to_string();
+    let (cb, step_action) = if let Some(cb) = value.get("callbackId").and_then(Value::as_str) {
+        let Some(sa) = value.get("stepAction").cloned() else {
+            return err_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PAYLOAD",
+                "缺少 stepAction",
+            );
+        };
+        if !sa.is_object() {
+            return err_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PAYLOAD",
+                "stepAction 必须是对象",
+            );
+        }
+        (cb.to_string(), sa)
+    } else {
+        if !value.is_object() {
+            return err_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_PAYLOAD",
+                "StepAction 必须是对象",
+            );
+        }
+        let pending = handle.pending_receipts.lock().await;
+        let steps: Vec<String> = pending
+            .iter()
+            .filter(|(_, (k, _))| *k == PendingKind::Step)
+            .map(|(id, _)| id.clone())
+            .collect();
+        drop(pending);
+        if steps.len() != 1 {
+            return err_response(
+                StatusCode::CONFLICT,
+                "STALE_ATTEMPT",
+                "没有唯一的待裁决 step_completed",
+            );
+        }
+        (steps[0].clone(), value.clone())
+    };
+    let receipt = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "callbackId": cb,
+        "stepAction": step_action
+    });
+    match resolve_sse_receipt(&handle, &cb, PendingKind::Step, fp, receipt).await {
+        Ok(_) => ok_json(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "callbackId": cb,
+            "ack": true
+        })),
+        Err(resp) => resp,
+    }
+}
+
 /// Prometheus 文本格式的轻量指标（进程内计数，不跨重启持久化）。
 async fn get_metrics(State(sc): State<Shared>) -> Response {
     let active = sc.admission.lock().await.total;
@@ -2251,6 +2679,9 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/runs/:run_id", get(get_run))
         .route("/v1/runs/:run_id/heartbeat", post(post_heartbeat))
         .route("/v1/runs/:run_id/cancel", post(post_cancel))
+        .route("/v1/runs/:run_id/events", get(get_run_events))
+        .route("/v1/runs/:run_id/tool-result", post(post_tool_result))
+        .route("/v1/runs/:run_id/step-action", post(post_step_action))
         .route("/v1/capabilities", get(get_capabilities))
         .route("/v1/admin/engines", get(get_admin_engines))
         .route("/v1/admin/runs", get(get_admin_runs))

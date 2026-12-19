@@ -286,6 +286,13 @@ class Run:
         self.mcp_fatal: dict | None = None
         self.mcp_config_path: str | None = None
         self.mcp_token: str | None = None
+        # SSE 交付模式：事件流 + 回执等待/幂等缓存
+        self.event_log: list[dict] = []
+        self.event_seq = 0
+        self.event_settled = False
+        self.event_cond = threading.Condition()
+        self.pending_receipts: dict[str, dict] = {}
+        self.receipt_results: dict[str, tuple[str, dict]] = {}
         self.last_callback_id: str | None = None
         self.usage: dict | None = None
 
@@ -341,6 +348,9 @@ class Sidecar:
                 raise ValueError(f"引擎 {name} tool_bridge 非法: {tb}（仅支持 stdin / mcp）")
             if tb == "mcp" and not any("{{mcpConfig}}" in str(a) for a in (cfg.get("command") or [])):
                 raise ValueError(f"引擎 {name} tool_bridge=mcp 需要在 command 中配置 {{{{mcpConfig}}}} 占位符")
+        self.delivery = (config.get("platform", {}).get("delivery") or "callback").lower()
+        if self.delivery not in ("callback", "sse"):
+            raise ValueError(f"platform.delivery 非法: {self.delivery}（仅支持 callback / sse）")
         self.platform_url = config.get("platform", {}).get("callback_url", "")
         self.callback_token = config.get("platform", {}).get("callback_token")
         self.callback_ca_cert = config.get("platform", {}).get("callback_ca_cert")
@@ -405,6 +415,8 @@ class Sidecar:
         return None
 
     def _emit(self, run: Run, kind: str, payload: dict, settled: bool = False) -> dict | None:
+        if self.delivery == "sse":
+            return self._emit_sse(run, kind, payload, settled)
         # 事件顺序闸门：settled 之后不再发普通事件；普通事件不得越过在途 settled。
         with run.event_gate:
             if settled:
@@ -432,6 +444,56 @@ class Sidecar:
                 else:
                     self.metrics["callbacks_failed"] += 1
             return reply
+
+    def _emit_sse(self, run: Run, kind: str, payload: dict, settled: bool) -> dict | None:
+        """无回调交付：事件追加到 run 事件流；tool_call/step_completed 等平台端点回执。"""
+        msg = {
+            "protocolVersion": PROTOCOL_VERSION,
+            "kind": kind,
+            "runId": run.run_id,
+            "attemptId": run.attempt_id,
+            "stepRunId": run.step.get("stepRunId"),
+            "sessionId": run.session_id,
+            "traceId": run.trace_id or run.run_id,
+            "callbackId": f"cb_{uuid.uuid4().hex[:12]}",
+            **payload,
+        }
+        need_wait = (not settled) and kind in ("tool_call", "step_completed")
+        cid = msg["callbackId"]
+        entry: dict | None = None
+        with run.event_gate:
+            if settled:
+                if run.settled_emitted:
+                    return None
+                run.settled_emitted = True
+            elif run.settled_emitted:
+                return None
+            run.last_callback_id = cid
+            with run.event_cond:
+                if need_wait:
+                    entry = {"kind": kind, "ready": None, "event": threading.Event()}
+                    run.pending_receipts[cid] = entry
+                run.event_seq += 1
+                if kind == "settled":
+                    run.event_settled = True
+                run.event_log.append({"seq": run.event_seq, "event": msg})
+                run.event_cond.notify_all()
+                if settled:
+                    # 唤醒并清空等待回执的 waiter（None → 已收尾）
+                    for pending in run.pending_receipts.values():
+                        pending["ready"] = None
+                        pending["event"].set()
+                    run.pending_receipts.clear()
+        with self.stats_lock:
+            self.metrics["callbacks_delivered"] += 1
+        if not need_wait or entry is None:
+            return {"ack": True}
+        # 等平台回执（不持 event_gate）；周期检查 run 终态以便取消/收尾退出
+        while True:
+            if entry["event"].wait(timeout=0.2):
+                return entry["ready"]
+            if run.finished or run.settled_emitted:
+                return None
 
     # ── 目录与会话锁 ──
     def _session_dir(self, session_id: str) -> Path:
@@ -1057,10 +1119,21 @@ class Sidecar:
             return 409, err("STALE_ATTEMPT", "执行已结束")
         # 租期由平台持有并按平台时钟计算；租约必须落在未来，不能给已过期的时间
         lease = int(run.runtime.get("heartbeatIntervalSeconds") or 5) * 4
+        lease_until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + lease))
+        # 平台 → sidecar 的 stop 通道（SSE 模式无回调响应体，心跳/取消均可下发 stop）
+        if isinstance(body, dict) and body.get("command") == "stop":
+            run.cancel_requested = True
+            self._kill(run)
+            self._settle(run, "cancelled", None)
+            return 200, {
+                "protocolVersion": PROTOCOL_VERSION,
+                "command": "stop",
+                "leaseUntil": lease_until,
+            }
         return 200, {
             "protocolVersion": PROTOCOL_VERSION,
             "command": "continue",
-            "leaseUntil": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + lease))),
+            "leaseUntil": lease_until,
         }
 
     def kill_all(self) -> int:
@@ -1190,6 +1263,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/v1/runs/"):
             split = urlsplit(self.path)
             parts = [p for p in split.path.split("/") if p]
+            if len(parts) == 4 and parts[3] == "events":
+                self._handle_sse_events(sc, parts[2], split, parse_qs(split.query))
+                return
             run_id = parts[2] if len(parts) >= 3 else ""
             run = sc.runs.get(run_id)
             if run is None:
@@ -1224,6 +1300,115 @@ class _Handler(BaseHTTPRequestHandler):
             ]})
         else:
             self._send(404, err("NOT_FOUND", self.path))
+
+    def _handle_sse_events(self, sc: Sidecar, run_id: str, split: Any, qs: dict) -> None:
+        if sc.delivery != "sse":
+            self._send(404, err("NOT_FOUND", "仅 platform.delivery=sse 提供事件流"))
+            return
+        run = sc.runs.get(run_id)
+        if run is None:
+            self._send(404, err("NOT_FOUND", run_id))
+            return
+        after_raw = (qs.get("after") or [None])[0]
+        if after_raw is None:
+            after_raw = self.headers.get("Last-Event-ID")
+        try:
+            after = int(after_raw) if after_raw is not None else 0
+        except Exception:
+            after = 0
+        try:
+            wait_ms = min(60000, max(0, int((qs.get("wait") or ["30000"])[0])))
+        except Exception:
+            wait_ms = 30000
+        deadline = time.time() + wait_ms / 1000.0
+        with run.event_cond:
+            while True:
+                items = [
+                    {"seq": e["seq"], "event": e["event"]}
+                    for e in run.event_log
+                    if e["seq"] > after
+                ]
+                if items or run.event_settled:
+                    payload: dict[str, Any] = {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "runId": run.run_id,
+                        "items": items,
+                        "nextSeq": items[-1]["seq"] if items else after,
+                        "settled": run.event_settled,
+                    }
+                    break
+                remain = deadline - time.time()
+                if remain <= 0:
+                    payload = {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "runId": run.run_id,
+                        "items": [],
+                        "nextSeq": after,
+                        "settled": False,
+                    }
+                    break
+                run.event_cond.wait(timeout=min(remain, 0.2))
+        self._send(200, payload)
+
+    def _handle_sse_receipt(self, sc: Sidecar, run_id: str, op: str, body: dict) -> tuple[int, dict]:
+        if sc.delivery != "sse":
+            return 404, err("NOT_FOUND", "仅 platform.delivery=sse 支持事件流回执")
+        run = sc.runs.get(run_id)
+        if run is None:
+            return 404, err("NOT_FOUND", run_id)
+        if not isinstance(body, dict):
+            return 422, err("INVALID_PAYLOAD", "请求体不是合法 JSON 对象")
+        fp = json.dumps(body, sort_keys=True, ensure_ascii=False)
+        expected_kind = "tool_call" if op == "tool-result" else "step_completed"
+        if op == "tool-result":
+            cb = body.get("callbackId")
+            if not isinstance(cb, str) or not cb:
+                return 422, err("INVALID_PAYLOAD", "缺少 callbackId")
+            receipt: dict[str, Any] = {"protocolVersion": PROTOCOL_VERSION, "callbackId": cb}
+            if "result" in body:
+                receipt["result"] = body["result"]
+            if "error" in body:
+                receipt["error"] = body["error"]
+        else:
+            if isinstance(body.get("callbackId"), str) and body.get("callbackId"):
+                cb = body["callbackId"]
+                step_action = body.get("stepAction")
+                if not isinstance(step_action, dict):
+                    return 422, err("INVALID_PAYLOAD", "缺少 stepAction")
+            else:
+                # StepAction 直接给出：取唯一等待中的 step_completed
+                with run.event_cond:
+                    steps = [
+                        cid for cid, e in run.pending_receipts.items() if e["kind"] == "step_completed"
+                    ]
+                if len(steps) != 1:
+                    return 409, err("STALE_ATTEMPT", "没有唯一的待裁决 step_completed")
+                cb = steps[0]
+                step_action = body
+            receipt = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "callbackId": cb,
+                "stepAction": step_action,
+            }
+        with run.event_cond:
+            if cb in run.receipt_results:
+                prev_fp, prev_ack = run.receipt_results[cb]
+                if prev_fp == fp:
+                    return 200, dict(prev_ack)
+                return 409, err("IDEMPOTENCY_CONFLICT", "同一 callbackId 收到不同回执请求体")
+            entry = run.pending_receipts.get(cb)
+            if entry is None:
+                return 404, err("NOT_FOUND", "没有等待该 callbackId 回执的调用")
+            if entry["kind"] != expected_kind:
+                return 422, err("INVALID_PAYLOAD", "callbackId 对应的等待类型不匹配")
+            run.pending_receipts.pop(cb, None)
+            ack = {"protocolVersion": PROTOCOL_VERSION, "callbackId": cb, "ack": True}
+            run.receipt_results[cb] = (fp, ack)
+            while len(run.receipt_results) > 512:
+                run.receipt_results.pop(next(iter(run.receipt_results)))
+            entry["ready"] = receipt
+            entry["event"].set()
+        return 200, ack
 
     def _handle_bridge(self, sc: Sidecar, run_id: str, op: str, body: dict) -> None:
         run = sc.runs.get(run_id)
@@ -1324,6 +1509,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(status, payload)
         elif parts[:2] == ["v1", "runs"] and len(parts) == 4 and parts[3] == "heartbeat":
             status, payload = sc.heartbeat(parts[2], body)
+            self._send(status, payload)
+        elif parts[:2] == ["v1", "runs"] and len(parts) == 4 and parts[3] in ("tool-result", "step-action"):
+            status, payload = self._handle_sse_receipt(sc, parts[2], parts[3], body)
             self._send(status, payload)
         elif parts[:3] == ["v1", "admin", "runs"] and len(parts) == 4 and parts[3] == "kill":
             run = sc.runs.get(parts[2])

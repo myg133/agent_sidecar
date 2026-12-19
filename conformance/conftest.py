@@ -97,9 +97,14 @@ def sidecar(platform, tmp_path):
             model_source: str | None = None,
             stream_coalesce_ms: int | None = None,
             stream_coalesce_max_bytes: int | None = None,
+            delivery: str | None = None,
         ) -> ContractClient:
             args = [sys.executable, FAKE_AGENT, "--mode", mode, "--format", fmt] + (extra or [])
-            platform_cfg: dict[str, Any] = {"callback_url": callback_url or platform.callback_url}
+            platform_cfg: dict[str, Any] = {
+                "callback_url": callback_url if callback_url is not None else platform.callback_url
+            }
+            if delivery is not None:
+                platform_cfg["delivery"] = delivery
             if callback_token is not None:
                 platform_cfg["callback_token"] = callback_token
             if callback_ca_cert is not None:

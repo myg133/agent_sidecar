@@ -36,7 +36,16 @@
 | `settled` | sidecar → 平台 | 回调 / SSE | — | `ack` |
 | `audit` | sidecar → 平台 | 回调 | — | `ack` |
 
-### 2.2 已声明但当前实现未消费/未填充的字段
+### 2.2 事件交付模式（部署配置，默认 callback）
+
+| 模式 | 配置 | 事件投递 | 平台回执 |
+|---|---|---|---|
+| `callback`（默认） | `platform.callback_url` 必填 | sidecar POST 到平台回调地址，按 `callbackId` 重试/幂等 | 同一 HTTP 响应体返回 |
+| `sse`（无回调地址） | `platform.delivery: "sse"`（`callback_url` 可省略） | 事件按单调 `seq` 存 run 事件流，平台经 `GET /v1/runs/{runId}/events?after=<seq>` 拉取（支持 `Last-Event-ID` / `wait` 长轮询；settle 后保留期与 run 历史上限一致） | `tool_call` → `POST /v1/runs/{runId}/tool-result`；`step_completed` → `POST /v1/runs/{runId}/step-action`（皆按 `callbackId` 幂等）；心跳 stop → `POST /v1/runs/{runId}/heartbeat` body `{"command":"stop"}` |
+
+两种模式下信封、事件语义、幂等键与 `settled` 终态规则完全一致；`callback` 默认行为不变。
+
+### 2.3 已声明但当前实现未消费/未填充的字段
 
 | 位置 | 字段 | 现状 |
 |---|---|---|
